@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>MyTravelMap — Planificador y video animado de viajes</title>
+    <meta
+      name="description"
+      content="Planifica tus destinos con carro, avión, tren o barco, añade fechas y notas, visualiza tus rutas en el mapa y reprodúcelas como video animado."
+    />
+
+    <!-- PWA iPhone / Android / PC -->
+    <meta name="theme-color" content="#1d4ed8" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="MyTravelMap" />
+    <link rel="manifest" href="./manifest.json" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231d4ed8'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='white' stroke-width='4'/%3E%3Cpolygon points='32,20 38,38 32,34 26,38' fill='white'/%3E%3C/svg%3E"
+    />
+
+    <!-- Tipografías -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Leaflet 1.9.4 (cdnjs) -->
+    <link
+      rel="stylesheet"
+      href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"
+      crossorigin=""
+    />
+
+    <!-- Estilos propios -->
+    <link rel="stylesheet" href="./styles.css?v=3" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <!-- Cabecera -->
+      <header class="app-header">
+        <button id="brandBtn" class="brand" type="button" aria-label="Ir al itinerario">
+          <span class="brand-mark" aria-hidden="true">
+            <i data-lucide="compass"></i>
+          </span>
+          <span class="brand-text">MyTravelMap</span>
+        </button>
+
+        <nav class="desktop-nav" aria-label="Secciones">
+          <button type="button" class="nav-link active" data-view="itinerary">
+            <i data-lucide="map-pin"></i>
+            <span>Itinerario</span>
+          </button>
+          <button type="button" class="nav-link" data-view="stats">
+            <i data-lucide="bar-chart-3"></i>
+            <span>Estadísticas</span>
+          </button>
+          <button type="button" class="nav-link" data-view="adventures">
+            <i data-lucide="folder-open"></i>
+            <span>Aventuras</span>
+          </button>
+        </nav>
+
+        <button id="playHeaderBtn" class="btn-primary header-play" type="button" disabled>
+          <i data-lucide="play"></i>
+          <span>Reproducir</span>
+        </button>
+      </header>
+
+      <!-- Área principal -->
+      <main class="workspace">
+        <!-- Panel lateral (PC) / Vista activa (Móvil) -->
+        <aside id="sidebar" class="sidebar" aria-label="Panel de viaje">
+          <section id="panel-itinerary" class="panel active"></section>
+          <section id="panel-stats" class="panel"></section>
+          <section id="panel-adventures" class="panel"></section>
+        </aside>
+
+        <!-- Escenario del mapa -->
+        <section id="mapStage" class="map-stage" aria-label="Mapa interactivo">
+          <div id="map"></div>
+
+          <!-- Aviso cuando no hay destinos -->
+          <div id="emptyMapHint" class="empty-map-hint">
+            <i data-lucide="map"></i>
+            <span>Añade destinos en el panel para trazar tu ruta en el mapa</span>
+          </div>
+
+          <!-- Controles flotantes en modo edición -->
+          <div id="mapFloatingControls" class="map-floating-controls hidden">
+            <button id="mobileVideoBtn" class="btn-primary btn-sm" type="button">
+              <i data-lucide="play"></i>
+              <span>Video</span>
+            </button>
+            <button id="fitRouteBtn" class="btn-outline btn-sm" type="button" aria-label="Encuadrar ruta">
+              <i data-lucide="maximize-2"></i>
+              <span>Encuadrar</span>
+            </button>
+          </div>
+
+          <!-- Leyenda inferior del mapa -->
+          <div id="mapLegend" class="map-legend hidden"></div>
+
+          <!-- Subtítulo superior en modo video -->
+          <div id="playbackCaption" class="playback-caption hidden"></div>
+
+          <!-- Acciones superiores en modo video -->
+          <div id="playbackTopActions" class="playback-top-actions hidden">
+            <button id="toggleCameraBtn" class="pb-chip active" type="button">
+              <i data-lucide="video"></i>
+              <span>Seguir cámara</span>
+            </button>
+            <button id="closePlaybackTopBtn" class="pb-chip" type="button" aria-label="Salir del video">
+              <i data-lucide="x"></i>
+              <span>Salir</span>
+            </button>
+          </div>
+
+          <!-- Tarjeta de resumen al finalizar el video -->
+          <div id="finaleCard" class="finale-card hidden"></div>
+
+          <!-- Barra inferior de reproducción -->
+          <div id="playbackBar" class="playback-bar hidden">
+            <div class="scrubber-wrap">
+              <div id="scrubberTicks" class="scrubber-ticks"></div>
+              <input
+                id="videoScrubber"
+                class="video-scrubber"
+                type="range"
+                min="0"
+                max="1"
+                step="0.0005"
+                value="0"
+                aria-label="Línea de tiempo del video"
+              />
+            </div>
+
+            <div class="pb-controls">
+              <div class="pb-transport">
+                <button id="prevLegBtn" class="pb-icon-btn" type="button" aria-label="Tramo anterior">
+                  <i data-lucide="skip-back"></i>
+                </button>
+                <button id="playPauseBtn" class="pb-play-btn" type="button" aria-label="Reproducir o pausar">
+                  <i data-lucide="pause"></i>
+                </button>
+                <button id="nextLegBtn" class="pb-icon-btn" type="button" aria-label="Siguiente tramo">
+                  <i data-lucide="skip-forward"></i>
+                </button>
+              </div>
+
+              <div class="pb-meta">
+                <span class="mono"><span id="timeElapsed">0:00</span> / <span id="timeTotal">0:00</span></span>
+                <span id="legCounter" class="leg-counter">Tramo 1 / 1</span>
+              </div>
+
+              <div class="pb-speeds" role="group" aria-label="Velocidad">
+                <button class="speed-btn" type="button" data-speed="0.5">0.5×</button>
+                <button class="speed-btn active" type="button" data-speed="1">1×</button>
+                <button class="speed-btn" type="button" data-speed="2">2×</button>
+                <button class="speed-btn" type="button" data-speed="3">3×</button>
+                <button class="speed-btn" type="button" data-speed="4">4×</button>
+              </div>
+
+              <div class="pb-mobile-actions">
+                <button id="mobileCamBtn" class="pb-icon-btn" type="button" aria-label="Cambiar cámara">
+                  <i data-lucide="video"></i>
+                </button>
+                <button id="mobileExitPbBtn" class="pb-icon-btn" type="button" aria-label="Salir del video">
+                  <i data-lucide="x"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Barra inferior de pestañas (móvil) -->
+      <nav class="mobile-tabs" aria-label="Navegación móvil">
+        <button type="button" class="mob-tab active" data-mob-tab="itinerary">
+          <i data-lucide="map-pin"></i>
+          <span>Itinerario</span>
+        </button>
+        <button type="button" class="mob-tab" data-mob-tab="map">
+          <i data-lucide="map"></i>
+          <span>Mapa</span>
+        </button>
+        <button type="button" class="mob-tab" data-mob-tab="stats">
+          <i data-lucide="bar-chart-3"></i>
+          <span>Stats</span>
+        </button>
+        <button type="button" class="mob-tab" data-mob-tab="adventures">
+          <i data-lucide="folder-open"></i>
+          <span>Viajes</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Modal de guía de instalación -->
+    <div id="installModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="installTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="installTitle">Instalar MyTravelMap</h3>
+          <button id="closeInstallModal" class="mini-btn" type="button" aria-label="Cerrar">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p><strong>iPhone (Safari):</strong> Toca el botón <em>Compartir</em> y selecciona <em>Añadir a pantalla de inicio</em>.</p>
+          <p><strong>Android (Chrome):</strong> Toca el menú <em>⋮</em> y selecciona <em>Instalar aplicación</em>.</p>
+          <p><strong>PC (Chrome / Edge):</strong> Haz clic en el icono de instalación en la barra de direcciones.</p>
+        </div>
+        <button id="okInstallModal" class="btn-primary full-width" type="button">Entendido</button>
+      </div>
+    </div>
+
+    <!-- Aviso sin conexión -->
+    <div id="offlineToast" class="offline-toast hidden">
+      Sin conexión a internet. Tus viajes guardados siguen disponibles.
+    </div>
+
+    <!-- Librerías externas (cdnjs, sin API key) -->
+    <script
+      src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"
+      crossorigin=""
+      defer
+    ></script>
+    <script
+      src="https://cdnjs.cloudflare.com/ajax/libs/lucide/1.86.0/lucide.min.js"
+      crossorigin=""
+      defer
+    ></script>
+
+    <!-- Lógica de la app -->
+    <script src="./script.js?v=3" defer></script>
+  </body>
+</html>
