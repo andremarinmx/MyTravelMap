@@ -240,11 +240,13 @@
   let searchRunId = 0;
   let searchTimer = null;
   let flyTimer = null;
+  let cinemaHintTimer = null;
   let deferredInstallPrompt = null;
 
   let playback = {
     open: false,
     playing: false,
+    cinema: false,
     progress: 0,
     speed: 1,
     followCamera: true,
@@ -349,6 +351,13 @@
     primaryTiles.addTo(map);
     editLayerGroup = L.layerGroup().addTo(map);
 
+    // Tocar/clicar el mapa durante el Modo Cine restaura los controles
+    map.on('click', () => {
+      if (playback.open && playback.cinema) {
+        setCinemaMode(false);
+      }
+    });
+
     // Clic derecho (o toque largo en móvil) para agregar un destino directamente en el mapa
     map.on('contextmenu', async (e) => {
       if (playback.open) return;
@@ -432,6 +441,29 @@
       ? `<i data-lucide="x"></i><span>Salir del video</span>`
       : `<i data-lucide="play"></i><span>Reproducir</span>`;
     refreshIcons();
+  }
+
+  function setCinemaMode(enabled) {
+    playback.cinema = Boolean(enabled);
+    const appEl = $('app');
+    if (appEl) appEl.classList.toggle('cinema-mode', playback.cinema);
+
+    const hint = $('cinemaHint');
+    if (cinemaHintTimer) {
+      clearTimeout(cinemaHintTimer);
+      cinemaHintTimer = null;
+    }
+    if (hint) {
+      if (playback.cinema) {
+        hint.classList.remove('hidden');
+        cinemaHintTimer = setTimeout(() => {
+          hint.classList.add('hidden');
+          cinemaHintTimer = null;
+        }, 2600);
+      } else {
+        hint.classList.add('hidden');
+      }
+    }
   }
 
   // === Cálculo de rutas ===
@@ -773,8 +805,9 @@
     startRaf();
   }
 
-  function openPlayback() {
+  function openPlayback(startInCinema = false) {
     if (!map || legs.length === 0) return;
+    const cinemaOn = startInCinema === true;
 
     clearFlyState();
     editLayerGroup.clearLayers();
@@ -787,6 +820,7 @@
       ...playback,
       open: true,
       playing: true,
+      cinema: cinemaOn,
       progress: 0,
       followCamera: true,
       segments,
@@ -804,6 +838,7 @@
     };
 
     $('app').classList.add('playback-mode');
+    setCinemaMode(cinemaOn);
     $('emptyMapHint').classList.add('hidden');
     $('mapFloatingControls').classList.add('hidden');
     $('mapLegend').classList.add('hidden');
@@ -884,6 +919,10 @@
       playback.rafId = null;
     }
     clearFlyState();
+    setCinemaMode(false);
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
     playback.open = false;
     playback.playing = false;
     playback.markerKey = '';
@@ -1071,6 +1110,7 @@
   }
 
   function showFinaleCard() {
+    setCinemaMode(false);
     const stats = computeStats();
     const used = TRANSPORT_ORDER.filter((m) => stats.byTransport[m].legs > 0);
     const el = $('finaleCard');
@@ -1250,7 +1290,10 @@
 
       ${legs.length > 0 && map ? `
         <div class="panel-footer">
-          <button id="panelPlayBtn" class="btn-primary full-width" type="button"><i data-lucide="film"></i>Reproducir video animado</button>
+          <div class="footer-btn-row">
+            <button id="panelPlayBtn" class="btn-primary" style="flex:1" type="button"><i data-lucide="play"></i>Reproducir</button>
+            <button id="panelCinemaBtn" class="btn-dark" style="flex:1" type="button" title="Solo mapa y animación sin botones"><i data-lucide="film"></i>Modo cine</button>
+          </div>
         </div>
       ` : ''}
     `;
@@ -1438,7 +1481,9 @@
     });
 
     const pBtn = $('panelPlayBtn');
-    if (pBtn) pBtn.onclick = openPlayback;
+    if (pBtn) pBtn.onclick = () => openPlayback(false);
+    const cBtn = $('panelCinemaBtn');
+    if (cBtn) cBtn.onclick = () => openPlayback(true);
   }
 
   function renderSearchSuggestions(items, box, input) {
@@ -1564,7 +1609,6 @@
         merged.push({ name: name.trim(), sub: sub || name, country: country || '', lat, lng });
       };
 
-      // TomTom (si se configuró clave gratuita)
       if (ttRes && ttRes.status === 'fulfilled' && Array.isArray(ttRes.value?.results)) {
         for (const r of ttRes.value.results) {
           const name = r.poi?.name || r.address?.freeformAddress;
@@ -1572,7 +1616,6 @@
         }
       }
 
-      // Photon (OSM con sesgo al mapa)
       if (pRes.status === 'fulfilled' && Array.isArray(pRes.value?.features)) {
         for (const f of pRes.value.features) {
           const pr = f.properties || {};
@@ -1583,7 +1626,6 @@
         }
       }
 
-      // Wikipedia (sitios turísticos, parques, museos, playas, monumentos)
       if (wRes.status === 'fulfilled' && wRes.value?.query?.pages) {
         const pages = Object.values(wRes.value.query.pages).sort((a, b) => (a.index || 99) - (b.index || 99));
         for (const p of pages) {
@@ -1593,7 +1635,6 @@
         }
       }
 
-      // Open-Meteo / GeoNames (tolerante a errores ortográficos para ciudades, pueblos y geografía)
       if (omRes.status === 'fulfilled' && Array.isArray(omRes.value?.results)) {
         for (const r of omRes.value.results) {
           const sub = [r.admin1, r.country].filter(Boolean).join(', ');
@@ -1601,7 +1642,6 @@
         }
       }
 
-      // Nominatim (direcciones y calles)
       if (nRes.status === 'fulfilled' && Array.isArray(nRes.value)) {
         for (const it of nRes.value) {
           const name = it.name || String(it.display_name || '').split(',')[0];
@@ -1686,7 +1726,7 @@
     `;
 
     const sp = $('statsPlayBtn');
-    if (sp) sp.onclick = openPlayback;
+    if (sp) sp.onclick = () => openPlayback(false);
   }
 
   function renderAdventures() {
@@ -1882,6 +1922,22 @@
       }
     });
 
+    document.addEventListener('keydown', (e) => {
+      if (!playback.open) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'Escape') {
+        if (playback.cinema) setCinemaMode(false);
+        else closePlayback();
+      } else if (e.key === 'h' || e.key === 'H') {
+        setCinemaMode(!playback.cinema);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        $('playPauseBtn')?.click();
+      }
+    });
+
     window.addEventListener('resize', () => {
       if (window.innerWidth >= 1024 && !playback.open) {
         $('sidebar').style.display = '';
@@ -1891,11 +1947,42 @@
     });
 
     $('brandBtn').onclick = () => { if (playback.open) closePlayback(); switchView('itinerary'); };
-    $('playHeaderBtn').onclick = () => (playback.open ? closePlayback() : openPlayback());
-    $('mobileVideoBtn').onclick = openPlayback;
+    $('playHeaderBtn').onclick = () => (playback.open ? closePlayback() : openPlayback(false));
+    $('mobileVideoBtn').onclick = () => openPlayback(false);
     $('fitRouteBtn').onclick = fitAllStops;
     $('closePlaybackTopBtn').onclick = closePlayback;
     $('mobileExitPbBtn').onclick = closePlayback;
+
+    const cinemaBtn = $('cinemaBtn');
+    if (cinemaBtn) cinemaBtn.onclick = () => setCinemaMode(true);
+    const mobileCinemaBtn = $('mobileCinemaBtn');
+    if (mobileCinemaBtn) mobileCinemaBtn.onclick = () => setCinemaMode(true);
+
+    const fsBtn = $('fullscreenBtn');
+    if (fsBtn) {
+      if (!document.documentElement.requestFullscreen) {
+        fsBtn.classList.add('hidden');
+      } else {
+        fsBtn.onclick = async () => {
+          try {
+            if (!document.fullscreenElement) {
+              await $('app').requestFullscreen();
+            } else {
+              await document.exitFullscreen();
+            }
+          } catch {}
+        };
+        document.addEventListener('fullscreenchange', () => {
+          const isFs = Boolean(document.fullscreenElement);
+          fsBtn.classList.toggle('active', isFs);
+          fsBtn.innerHTML = isFs
+            ? `<i data-lucide="minimize-2"></i><span>Salir pantalla</span>`
+            : `<i data-lucide="maximize-2"></i><span>Pantalla completa</span>`;
+          refreshIcons();
+          if (map) setTimeout(() => map.invalidateSize({ animate: false }), 100);
+        });
+      }
+    }
 
     $('playPauseBtn').onclick = () => {
       if (playback.progress >= 1) {

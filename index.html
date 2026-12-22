@@ -38,7 +38,7 @@
     />
 
     <!-- Estilos propios -->
-    <link rel="stylesheet" href="./styles.css?v=3" />
+    <link rel="stylesheet" href="./styles.css?v=4" />
   </head>
   <body>
     <div id="app" class="app">
@@ -115,10 +115,23 @@
               <i data-lucide="video"></i>
               <span>Seguir cámara</span>
             </button>
+            <button id="cinemaBtn" class="pb-chip" type="button" title="Ocultar botones (tecla H)">
+              <i data-lucide="eye-off"></i>
+              <span>Solo mapa</span>
+            </button>
+            <button id="fullscreenBtn" class="pb-chip" type="button" aria-label="Pantalla completa">
+              <i data-lucide="maximize-2"></i>
+              <span>Pantalla completa</span>
+            </button>
             <button id="closePlaybackTopBtn" class="pb-chip" type="button" aria-label="Salir del video">
               <i data-lucide="x"></i>
               <span>Salir</span>
             </button>
+          </div>
+
+          <!-- Aviso temporal al activar Modo Cine -->
+          <div id="cinemaHint" class="cinema-hint hidden">
+            Modo solo mapa · Toca la pantalla o pulsa Esc para mostrar controles
           </div>
 
           <!-- Tarjeta de resumen al finalizar el video -->
@@ -167,6 +180,9 @@
               </div>
 
               <div class="pb-mobile-actions">
+                <button id="mobileCinemaBtn" class="pb-icon-btn" type="button" aria-label="Modo solo mapa">
+                  <i data-lucide="eye-off"></i>
+                </button>
                 <button id="mobileCamBtn" class="pb-icon-btn" type="button" aria-label="Cambiar cámara">
                   <i data-lucide="video"></i>
                 </button>
@@ -236,6 +252,6 @@
     ></script>
 
     <!-- Lógica de la app -->
-    <script src="./script.js?v=3" defer></script>
+    <script src="./script.js?v=4" defer></script>
   </body>
 </html>
