@@ -281,7 +281,7 @@
     saveState();
   }
 
-  // === Utilidades de teselas (Precarga a 4x y renderizado de video) ===
+  // === Utilidades de teselas (Precarga por tramo y exportación de video) ===
   function lng2tileX(lng, z) {
     return ((lng + 180) / 360) * Math.pow(2, z);
   }
@@ -296,7 +296,29 @@
     return template.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
   }
 
-  function preloadPlaybackTiles(segments, baseZoom) {
+  function targetZoom(distMeters, mode) {
+    const km = distMeters / 1000;
+    if (mode === 'plane') {
+      if (km > 6000) return 3;
+      if (km > 2800) return 4;
+      if (km > 1200) return 5;
+      if (km > 450)  return 6;
+      if (km > 150)  return 7;
+      return 9;
+    }
+    if (km > 2500) return 4;
+    if (km > 1100) return 5;
+    if (km > 500)  return 6;
+    if (km > 220)  return 7;
+    if (km > 90)   return 8;
+    if (km > 40)   return 9;
+    if (km > 18)   return 10;
+    if (km > 8)    return 11;
+    if (km > 3)    return 12;
+    return 13;
+  }
+
+  function preloadPlaybackTiles(segments) {
     if (!segments.length) return;
     const keys = new Set();
     const urls = [];
@@ -313,8 +335,8 @@
 
     for (const seg of segments) {
       const path = seg.leg.path;
-      const z = baseZoom;
-      const step = Math.max(1, Math.floor(path.length / 12));
+      const z = targetZoom(seg.leg.distanceMeters, seg.leg.transport);
+      const step = Math.max(1, Math.floor(path.length / 10));
       for (let i = 0; i < path.length; i += step) {
         const pt = path[i];
         const cx = Math.floor(lng2tileX(pt.lng, z));
@@ -325,7 +347,7 @@
           }
         }
       }
-      if (urls.length >= 110) break;
+      if (urls.length >= 140) break;
     }
 
     let idx = 0;
@@ -755,7 +777,7 @@
     map.fitBounds(bounds, { padding: [64, 64], maxZoom: 11, animate: false });
   }
 
-  // === Reproducción de video animado ===
+  // === Reproducción de video animado con zoom dinámico por distancia ===
   function buildTimeline() {
     const rawDurs = legs.map((l) =>
       Math.min(5.6, Math.max(2.8, 2.2 + Math.log10(Math.max(10, l.distanceMeters / 1000)) * 0.85))
@@ -817,16 +839,10 @@
     return { partial, pos, deg: bearing(p1, path[Math.min(path.length - 1, hi + 1)]) };
   }
 
-  function targetZoom(distMeters, mode) {
-    const km = distMeters / 1000;
-    if (mode === 'plane') return km > 5500 ? 4 : km > 2000 ? 5 : km > 700 ? 6 : 7;
-    return km > 1500 ? 5 : km > 600 ? 6 : km > 250 ? 7 : km > 90 ? 8 : 9;
-  }
-
-  function computeTripBaseZoom() {
-    if (!legs.length) return 5;
-    const zs = legs.map((l) => targetZoom(l.distanceMeters, l.transport)).sort((a, b) => a - b);
-    return zs[Math.floor(zs.length / 2)];
+  function getLegZoom(seg, speed = 1) {
+    if (!seg) return 6;
+    const z = targetZoom(seg.leg.distanceMeters, seg.leg.transport);
+    return speed >= 4 ? Math.min(z, 11) : z;
   }
 
   function cleanupPlaybackLayers() {
@@ -849,19 +865,20 @@
 
   function resetPlaybackToStart() {
     clearFlyState();
-    const p0 = playback.segments[0]?.leg.path[0];
-    const baseZoom = computeTripBaseZoom();
+    const firstSeg = playback.segments[0];
+    const p0 = firstSeg?.leg.path[0];
+    const initialZoom = getLegZoom(firstSeg, playback.speed);
     playback.progress = 0;
     playback.playing = true;
     playback.lastTs = null;
     playback.activeIdx = -1;
     playback.markerKey = '';
     playback.cam = p0 ? { lat: p0.lat, lng: p0.lng } : null;
-    playback.zoom = baseZoom;
+    playback.zoom = initialZoom;
     playback.holdSec = 0;
     playback.dwellDoneIdx = -1;
     if (p0 && map) {
-      map.setView([p0.lat, p0.lng], baseZoom, { animate: false });
+      map.setView([p0.lat, p0.lng], initialZoom, { animate: false });
     }
     $('finaleCard').classList.add('hidden');
     updatePlaybackFrame(0);
@@ -878,7 +895,7 @@
     cleanupPlaybackLayers();
 
     const { segments, totalSec } = buildTimeline();
-    const baseZoom = computeTripBaseZoom();
+    const initialZoom = getLegZoom(segments[0], playback.speed);
 
     playback = {
       ...playback,
@@ -895,7 +912,7 @@
       styledMode: null,
       vehicleMode: null,
       cam: null,
-      zoom: baseZoom,
+      zoom: initialZoom,
       holdSec: 0,
       dwellDoneIdx: -1,
       flying: false,
@@ -965,10 +982,10 @@
     playback.vehicleMode = m0;
 
     map.invalidateSize({ animate: false });
-    map.setView([p0.lat, p0.lng], baseZoom, { animate: false });
+    map.setView([p0.lat, p0.lng], initialZoom, { animate: false });
     playback.cam = { lat: p0.lat, lng: p0.lng };
     updatePlaybackFrame(0);
-    preloadPlaybackTiles(segments, baseZoom);
+    preloadPlaybackTiles(segments);
 
     setTimeout(() => {
       if (map && playback.open) map.invalidateSize({ animate: false });
@@ -1072,14 +1089,14 @@
       });
       playback.activeIdx = active.legIndex;
 
+      // Zoom in automático en tramos cortos y zoom out en tramos largos
       if (active.legIndex > 0 && playback.followCamera && playback.playing) {
-        const idealRaw = targetZoom(active.leg.distanceMeters, mode);
-        const ideal = playback.speed >= 3 ? Math.min(idealRaw, 6) : idealRaw;
-        if (playback.zoom !== null && Math.abs(ideal - playback.zoom) >= 2) {
+        const ideal = getLegZoom(active, playback.speed);
+        if (playback.zoom !== null && Math.abs(ideal - playback.zoom) >= 1) {
           playback.zoom = ideal;
           playback.flying = true;
-          const flyDur = playback.speed >= 3 ? 0.36 : 0.72;
-          playback.holdSec = flyDur + 0.05;
+          const flyDur = playback.speed >= 3 ? 0.4 : 0.78;
+          playback.holdSec = flyDur + 0.06;
           playback.cam = { lat: sample.pos.lat, lng: sample.pos.lng };
           map.flyTo([sample.pos.lat, sample.pos.lng], ideal, { duration: flyDur, easeLinearity: 0.35 });
           if (flyTimer) clearTimeout(flyTimer);
@@ -1252,7 +1269,7 @@
     refreshIcons();
   }
 
-  // === Pantalla de carga y exportación real del video (MP4 / WebM) ===
+  // === Pantalla de carga y exportación real del video (Vertical móvil / Horizontal PC + Zoom dinámico) ===
   function roundRectPath(ctx, x, y, w, h, r) {
     ctx.beginPath();
     ctx.moveTo(x + r, y);
@@ -1442,26 +1459,30 @@
     updatePlayIcon();
     exportCancelled = false;
 
-    setExportUiState('loading', 'Creando tu video...', 'Preparando mapa y trayectorias...', 2);
+    // Vertical en celular (720x1280) / Horizontal en PC (1280x720)
+    const isPortrait = window.innerHeight > window.innerWidth || window.innerWidth < 768;
+    const W = isPortrait ? 720 : 1280;
+    const H = isPortrait ? 1280 : 720;
+    const formatLabel = isPortrait ? 'vertical (720×1280)' : 'horizontal (1280×720)';
 
-    const W = 1280;
-    const H = 720;
+    setExportUiState('loading', 'Creando tu video...', `Preparando formato ${formatLabel}...`, 2);
+
     const canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d');
 
     const segs = playback.segments;
-    const baseZoom = computeTripBaseZoom();
     const stops = activeAdv().destinations;
     const exportSpeed = Math.max(1, playback.speed);
 
-    // 1) Precargar teselas necesarias
+    // 1) Precargar teselas por tramo en su zoom correspondiente + zoom padre de respaldo
     const tileCache = new Map();
     const neededTiles = [];
     const seenTiles = new Set();
 
     const registerTile = (z, tx, ty) => {
+      if (z < 2 || z > 18) return;
       const n = Math.pow(2, z);
       const wx = ((tx % n) + n) % n;
       if (ty < 0 || ty >= n) return;
@@ -1471,22 +1492,30 @@
       neededTiles.push({ key, url: formatTileUrl(activeTileUrlTemplate, z, wx, ty) });
     };
 
-    for (const seg of segs) {
-      const z = baseZoom;
-      const step = Math.max(1, Math.floor(seg.leg.path.length / 18));
+    const halfTilesX = Math.ceil(W / 512) + 1;
+    const halfTilesY = Math.ceil(H / 512) + 1;
+
+    for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+      const seg = segs[sIdx];
+      const z = getLegZoom(seg, 1);
+      const step = Math.max(1, Math.floor(seg.leg.path.length / 16));
       for (let i = 0; i < seg.leg.path.length; i += step) {
         const pt = seg.leg.path[i];
         const cx = Math.floor(lng2tileX(pt.lng, z));
         const cy = Math.floor(lat2tileY(pt.lat, z));
-        for (let dx = -3; dx <= 3; dx++) {
-          for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -halfTilesX; dx <= halfTilesX; dx++) {
+          for (let dy = -halfTilesY; dy <= halfTilesY; dy++) {
             registerTile(z, cx + dx, cy + dy);
           }
+        }
+        // Tesela padre (z - 1) para transiciones fluidas
+        if (z > 3) {
+          registerTile(z - 1, Math.floor(cx / 2), Math.floor(cy / 2));
         }
       }
     }
 
-    const maxTiles = neededTiles.slice(0, 180);
+    const maxTiles = neededTiles.slice(0, 240);
     let loadedCount = 0;
     const loadOneTile = (item) =>
       new Promise((resolve) => {
@@ -1519,7 +1548,7 @@
       setExportUiState(
         'loading',
         'Creando tu video...',
-        `Cargando mapa (${loadedCount}/${maxTiles.length})...`,
+        `Cargando mapa ${formatLabel} (${loadedCount}/${maxTiles.length})...`,
         2 + (loadedCount / Math.max(1, maxTiles.length)) * 28
       );
     }
@@ -1586,7 +1615,11 @@
       ctx.restore();
     };
 
-    const renderCanvasFrame = (p) => {
+    let exportZoom = getLegZoom(segs[0], 1);
+    let exportCamLat = segs[0].leg.path[0].lat;
+    let exportCamLng = segs[0].leg.path[0].lng;
+
+    const renderCanvasFrame = (p, dt = 0.033) => {
       const clamped = Math.max(0, Math.min(1, p));
       const active = segs.find((s) => clamped >= s.startT && clamped <= s.endT) || segs[segs.length - 1];
       const span = active.endT - active.startT;
@@ -1596,30 +1629,60 @@
       const mode = active.leg.transport;
       const cfg = TRANSPORT[mode];
 
-      const camLat = sample.pos.lat;
-      const camLng = sample.pos.lng;
-      const z = baseZoom;
-      const centerX = lng2tileX(camLng, z);
-      const centerY = lat2tileY(camLat, z);
+      // Interpolación suave de cámara y zoom dinámico por distancia
+      const idealZ = getLegZoom(active, 1);
+      exportZoom += (idealZ - exportZoom) * Math.min(1, dt * 2.8);
+      exportCamLat += (sample.pos.lat - exportCamLat) * Math.min(1, dt * 7);
+      exportCamLng += (sample.pos.lng - exportCamLng) * Math.min(1, dt * 7);
+
+      const z = exportZoom;
+      const zi = Math.max(2, Math.min(18, Math.round(z)));
+      const scale = Math.pow(2, z - zi);
+      const tilePx = 256 * scale;
+
+      const centerX = lng2tileX(exportCamLng, z);
+      const centerY = lat2tileY(exportCamLat, z);
+      const centerX_zi = centerX / scale;
+      const centerY_zi = centerY / scale;
 
       ctx.fillStyle = '#dbeafe';
       ctx.fillRect(0, 0, W, H);
 
-      const n = Math.pow(2, z);
-      const minTx = Math.floor(centerX - W / 512) - 1;
-      const maxTx = Math.floor(centerX + W / 512) + 1;
-      const minTy = Math.floor(centerY - H / 512) - 1;
-      const maxTy = Math.floor(centerY + H / 512) + 1;
+      const n = Math.pow(2, zi);
+      const minTx = Math.floor(centerX_zi - W / (2 * tilePx)) - 1;
+      const maxTx = Math.floor(centerX_zi + W / (2 * tilePx)) + 1;
+      const minTy = Math.floor(centerY_zi - H / (2 * tilePx)) - 1;
+      const maxTy = Math.floor(centerY_zi + H / (2 * tilePx)) + 1;
 
       for (let tx = minTx; tx <= maxTx; tx++) {
         for (let ty = minTy; ty <= maxTy; ty++) {
           if (ty < 0 || ty >= n) continue;
           const wx = ((tx % n) + n) % n;
-          const img = tileCache.get(`${z}/${wx}/${ty}`);
+          const dx = W / 2 + (tx - centerX_zi) * tilePx;
+          const dy = H / 2 + (ty - centerY_zi) * tilePx;
+
+          const img = tileCache.get(`${zi}/${wx}/${ty}`);
           if (img) {
-            const dx = Math.floor(W / 2 + (tx - centerX) * 256);
-            const dy = Math.floor(H / 2 + (ty - centerY) * 256);
-            ctx.drawImage(img, dx, dy, 257, 257);
+            ctx.drawImage(img, Math.floor(dx), Math.floor(dy), Math.ceil(tilePx) + 1, Math.ceil(tilePx) + 1);
+          } else if (zi > 2) {
+            const pwx = Math.floor(wx / 2);
+            const pty = Math.floor(ty / 2);
+            const parentImg = tileCache.get(`${zi - 1}/${pwx}/${pty}`);
+            if (parentImg) {
+              const sw = parentImg.width / 2;
+              const sh = parentImg.height / 2;
+              ctx.drawImage(
+                parentImg,
+                (wx % 2) * sw,
+                (ty % 2) * sh,
+                sw,
+                sh,
+                Math.floor(dx),
+                Math.floor(dy),
+                Math.ceil(tilePx) + 1,
+                Math.ceil(tilePx) + 1
+              );
+            }
           }
         }
       }
@@ -1641,7 +1704,7 @@
       for (let i = 0; i < Math.min(visibleCount, stops.length); i++) {
         const s = stops[i];
         const pt = projectPt(s.lat, s.lng, centerX, centerY, z);
-        if (pt.x < -80 || pt.x > W + 80 || pt.y < -80 || pt.y > H + 80) continue;
+        if (pt.x < -100 || pt.x > W + 100 || pt.y < -100 || pt.y > H + 100) continue;
 
         const isStart = i === 0;
         const isEnd = i === stops.length - 1 && stops.length > 1;
@@ -1652,9 +1715,9 @@
         ctx.font = isHL ? '700 14px "Plus Jakarta Sans", sans-serif' : '700 12px "Plus Jakarta Sans", sans-serif';
         const labelText = isHL && s.country ? `${s.name} · ${s.country}` : s.name;
         const tw = ctx.measureText(labelText).width;
-        const bw = tw + 22;
+        const bw = Math.min(W - 40, tw + 22);
         const bh = isHL ? 40 : 26;
-        const bx = pt.x - bw / 2;
+        const bx = Math.max(16, Math.min(W - bw - 16, pt.x - bw / 2));
         const by = pt.y - 20 - bh;
 
         ctx.shadowColor = 'rgba(15, 23, 42, 0.25)';
@@ -1665,16 +1728,17 @@
 
         ctx.shadowBlur = 0;
         ctx.textAlign = 'center';
+        const labelCenterX = bx + bw / 2;
         if (isHL) {
           ctx.fillStyle = '#7dd3fc';
           ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
-          ctx.fillText(isStart ? 'Inicio del viaje' : `Destino ${i + 1}`, pt.x, by + 15);
+          ctx.fillText(isStart ? 'Inicio del viaje' : `Destino ${i + 1}`, labelCenterX, by + 15, bw - 16);
           ctx.fillStyle = '#ffffff';
           ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
-          ctx.fillText(labelText, pt.x, by + 31);
+          ctx.fillText(labelText, labelCenterX, by + 31, bw - 16);
         } else {
           ctx.fillStyle = '#0f172a';
-          ctx.fillText(labelText, pt.x, by + 17);
+          ctx.fillText(labelText, labelCenterX, by + 17, bw - 16);
         }
         ctx.restore();
 
@@ -1698,42 +1762,47 @@
       const vp = projectPt(sample.pos.lat, sample.pos.lng, centerX, centerY, z);
       drawCanvasVehicle(ctx, vp.x, vp.y, sample.deg, mode, cfg.color);
 
+      // HUD adaptable a formato horizontal o vertical
       const legKm = active.leg.distanceMeters / 1000;
       const traveled = active.distBeforeKm + legKm * lt;
       const fromStop = stops[active.legIndex];
       const toStop = stops[active.legIndex + 1];
 
+      const hudW = isPortrait ? W - 40 : 440;
+      const hudX = isPortrait ? 20 : 24;
+      const hudY = isPortrait ? 40 : 24;
+
       ctx.save();
       ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-      roundRectPath(ctx, 24, 24, 420, 82, 14);
+      roundRectPath(ctx, hudX, hudY, hudW, 84, 14);
       ctx.fill();
 
       ctx.fillStyle = '#7dd3fc';
       ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(activeAdv().title, 40, 48);
+      ctx.fillText(activeAdv().title, hudX + 16, hudY + 24, hudW - 120);
 
       ctx.textAlign = 'right';
       ctx.fillStyle = '#ffffff';
       ctx.font = '700 13px "JetBrains Mono", monospace';
-      ctx.fillText(formatKm(traveled), 428, 48);
+      ctx.fillText(formatKm(traveled), hudX + hudW - 16, hudY + 24);
 
       ctx.textAlign = 'left';
       ctx.fillStyle = '#ffffff';
       ctx.font = '800 17px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(`${fromStop.name} → ${toStop.name}`, 40, 74);
+      ctx.fillText(`${fromStop.name} → ${toStop.name}`, hudX + 16, hudY + 50, hudW - 32);
 
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(`${cfg.label} · ${formatKm(legKm)} · ${formatDur(active.leg.durationHours)}`, 40, 94);
+      ctx.fillText(`${cfg.label} · ${formatKm(legKm)} · ${formatDur(active.leg.durationHours)}`, hudX + 16, hudY + 70, hudW - 32);
 
       ctx.textAlign = 'right';
       ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
       ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText('MyTravelMap', W - 24, H - 20);
+      ctx.fillText('MyTravelMap', W - 24, H - 22);
       ctx.restore();
     };
 
-    renderCanvasFrame(0);
+    renderCanvasFrame(0, 0.033);
     recorder.start(250);
 
     let exportProgress = 0;
@@ -1767,11 +1836,11 @@
         }
 
         const clampedP = Math.min(1, exportProgress);
-        renderCanvasFrame(clampedP);
+        renderCanvasFrame(clampedP, dt);
         setExportUiState(
           'loading',
           'Creando tu video...',
-          `Grabando tramo ${curSeg.legIndex + 1} de ${segs.length}...`,
+          `Grabando tramo ${curSeg.legIndex + 1} de ${segs.length} (${formatLabel})...`,
           30 + clampedP * 68
         );
 
@@ -1802,13 +1871,13 @@
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/gi, '-')
         .replace(/^-|-$/g, '') || 'mi-aventura';
-    lastExportFilename = `${safeTitle}.${ext}`;
+    lastExportFilename = `${safeTitle}-${isPortrait ? 'vertical' : 'horizontal'}.${ext}`;
 
     triggerExportDownload();
     setExportUiState(
       'done',
       '¡Video listo!',
-      `Tu descarga (${lastExportFilename}) ya comenzó. Si no la ves, pulsa «Guardar video».`
+      `Formato ${formatLabel} · ${lastExportFilename}. Si no inició la descarga, pulsa «Guardar video».`
     );
   }
 
@@ -2698,7 +2767,8 @@
       if (!playback.followCamera) {
         fitAllStops();
       } else if (playback.open && map) {
-        playback.zoom = computeTripBaseZoom();
+        const curSeg = playback.segments[Math.max(0, playback.activeIdx)] || playback.segments[0];
+        playback.zoom = getLegZoom(curSeg, playback.speed);
         map.setZoom(playback.zoom, { animate: false });
         updatePlaybackFrame(playback.progress);
       }

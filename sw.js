@@ -1,9 +1,9 @@
-const CACHE_NAME = 'mytravelmap-shell-v6';
+const CACHE_NAME = 'mytravelmap-shell-v7';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=6',
-  './script.js?v=6',
+  './styles.css?v=7',
+  './script.js?v=7',
   './manifest.json',
   './assets/icon-192.png',
   './assets/icon-512.png'
@@ -11,7 +11,9 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(SHELL_ASSETS.map((url) => cache.add(url).catch(() => {})))
+    )
   );
   self.skipWaiting();
 });
