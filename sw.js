@@ -1,9 +1,9 @@
-const CACHE_NAME = 'mytravelmap-shell-v7';
+const CACHE_NAME = 'mytravelmap-shell-v8';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=7',
-  './script.js?v=7',
+  './styles.css?v=8',
+  './script.js?v=8',
   './manifest.json',
   './assets/icon-192.png',
   './assets/icon-512.png'

@@ -40,7 +40,7 @@
     />
 
     <!-- Estilos propios -->
-    <link rel="stylesheet" href="./styles.css?v=7" />
+    <link rel="stylesheet" href="./styles.css?v=8" />
   </head>
   <body>
     <div id="app" class="app">
@@ -121,9 +121,9 @@
               <i data-lucide="eye-off"></i>
               <span>Solo mapa</span>
             </button>
-            <button id="downloadVideoBtn" class="pb-chip" type="button" title="Exportar animación en video">
+            <button id="downloadVideoBtn" class="pb-chip" type="button" title="Grabar pantalla con tu dispositivo">
               <i data-lucide="download"></i>
-              <span>Descargar</span>
+              <span>Grabar video</span>
             </button>
             <button id="fullscreenBtn" class="pb-chip" type="button" aria-label="Pantalla completa">
               <i data-lucide="maximize-2"></i>
@@ -138,6 +138,12 @@
           <!-- Aviso temporal al activar Modo Cine -->
           <div id="cinemaHint" class="cinema-hint hidden">
             Modo solo mapa · Toca la pantalla o pulsa Esc para mostrar controles
+          </div>
+
+          <!-- Cuenta regresiva antes de iniciar grabación limpia -->
+          <div id="recordCountdown" class="record-countdown hidden">
+            <div class="countdown-num" id="countdownNum">3</div>
+            <div class="countdown-sub" id="countdownSub">Inicia la grabación de pantalla de tu dispositivo...</div>
           </div>
 
           <!-- Tarjeta de resumen al finalizar el video -->
@@ -183,10 +189,12 @@
                 <button class="speed-btn" type="button" data-speed="2">2×</button>
                 <button class="speed-btn" type="button" data-speed="3">3×</button>
                 <button class="speed-btn" type="button" data-speed="4">4×</button>
+                <button class="speed-btn" type="button" data-speed="5">5×</button>
+                <button class="speed-btn" type="button" data-speed="6">6×</button>
               </div>
 
               <div class="pb-mobile-actions">
-                <button id="mobileDownloadBtn" class="pb-icon-btn" type="button" aria-label="Descargar video">
+                <button id="mobileDownloadBtn" class="pb-icon-btn" type="button" aria-label="Grabar video">
                   <i data-lucide="download"></i>
                 </button>
                 <button id="mobileCinemaBtn" class="pb-icon-btn" type="button" aria-label="Modo solo mapa">
@@ -225,27 +233,44 @@
       </nav>
     </div>
 
-    <!-- Pantalla de carga y descarga de video -->
-    <div id="exportOverlay" class="export-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
-      <div class="export-card">
-        <div id="exportIconWrap" class="export-icon-wrap">
-          <div class="export-spinner"></div>
-        </div>
-        <h3 id="exportTitle">Preparando tu video...</h3>
-        <p id="exportStatus">Iniciando exportación...</p>
-        <div id="exportBarTrack" class="export-bar-track">
-          <div id="exportBarFill" class="export-bar-fill"></div>
-        </div>
-        <div id="exportMeta" class="export-meta">
-          <span id="exportPct" class="mono">0%</span>
-          <button id="cancelExportBtn" class="btn-outline btn-sm" type="button">Cancelar</button>
-        </div>
-        <div id="exportDoneActions" class="export-done-actions hidden">
-          <button id="manualDownloadBtn" class="btn-primary full-width" type="button">
-            <i data-lucide="download"></i>
-            <span>Guardar video</span>
+    <!-- Modal de acceso directo a grabación nativa según dispositivo -->
+    <div id="recordModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="recordTitle">
+      <div class="modal-card modal-record">
+        <div class="modal-head">
+          <div>
+            <h3 id="recordTitle">Grabar video de tu viaje</h3>
+            <span id="recordDetectedBadge" class="record-badge">Dispositivo detectado</span>
+          </div>
+          <button id="closeRecordModal" class="mini-btn" type="button" aria-label="Cerrar">
+            <i data-lucide="x"></i>
           </button>
-          <button id="closeExportBtn" class="btn-outline full-width" type="button">Cerrar</button>
+        </div>
+
+        <div class="modal-body">
+          <p class="record-intro">
+            Usa el grabador de pantalla nativo de tu dispositivo para obtener la máxima fluidez sin errores de procesamiento.
+          </p>
+
+          <div id="recordPlatformTabs" class="record-tabs" role="tablist" aria-label="Dispositivo">
+            <button type="button" class="record-tab" data-platform="ios"><i data-lucide="smartphone"></i>iPhone / iPad</button>
+            <button type="button" class="record-tab" data-platform="android"><i data-lucide="smartphone"></i>Android</button>
+            <button type="button" class="record-tab" data-platform="windows"><i data-lucide="monitor"></i>Windows</button>
+            <button type="button" class="record-tab" data-platform="mac"><i data-lucide="laptop"></i>Mac</button>
+          </div>
+
+          <div id="recordStepsBody" class="record-steps-box"></div>
+
+          <label class="record-option">
+            <input id="recordKeepCaption" type="checkbox" checked />
+            <span>Mantener tarjeta con el nombre de la ruta durante la grabación</span>
+          </label>
+        </div>
+
+        <div class="record-actions">
+          <button id="startCleanRecordBtn" class="btn-primary full-width" type="button">
+            <i data-lucide="play"></i>
+            <span>Preparar pantalla limpia y reproducir</span>
+          </button>
         </div>
       </div>
     </div>
@@ -286,6 +311,6 @@
     ></script>
 
     <!-- Lógica de la app -->
-    <script src="./script.js?v=7" defer></script>
+    <script src="./script.js?v=8" defer></script>
   </body>
 </html>

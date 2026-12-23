@@ -36,6 +36,8 @@
   const toRad = (d) => (d * Math.PI) / 180;
   const toDeg = (r) => (r * 180) / Math.PI;
   const easeInOut = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+  const normalizeLng = (lng) => ((((lng + 180) % 360) + 360) % 360) - 180;
+  const shortestLngDelta = (fromLng, toLng) => ((toLng - fromLng + 540) % 360) - 180;
 
   function refreshIcons() {
     try {
@@ -65,7 +67,7 @@
   function haversine(a, b) {
     const R = 6371000;
     const dLat = toRad(b.lat - a.lat);
-    const dLng = toRad(b.lng - a.lng);
+    const dLng = toRad(shortestLngDelta(a.lng, b.lng));
     const h =
       Math.sin(dLat / 2) ** 2 +
       Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
@@ -75,7 +77,7 @@
   function bearing(a, b) {
     const l1 = toRad(a.lat);
     const l2 = toRad(b.lat);
-    const dl = toRad(b.lng - a.lng);
+    const dl = toRad(shortestLngDelta(a.lng, b.lng));
     const y = Math.sin(dl) * Math.cos(l2);
     const x = Math.cos(l1) * Math.sin(l2) - Math.sin(l1) * Math.cos(l2) * Math.cos(dl);
     return (toDeg(Math.atan2(y, x)) + 360) % 360;
@@ -93,8 +95,9 @@
     const omega = Math.acos(dot);
     const sinO = Math.sin(omega);
 
+    const dLngShortest = shortestLngDelta(a.lng, b.lng);
     const bias = mode === 'boat' ? 0.08 : mode === 'plane' ? 0 : 0.03;
-    const pLat = -(b.lng - a.lng), pLng = b.lat - a.lat;
+    const pLat = -dLngShortest, pLng = b.lat - a.lat;
     const pLen = Math.hypot(pLat, pLng) || 1;
     const amp = bias > 0 ? Math.min(4, Math.max(0.05, (dist / 1e6) * bias * 2.5)) : 0;
 
@@ -104,7 +107,7 @@
       let lat, lng;
       if (sinO < 1e-6) {
         lat = a.lat + (b.lat - a.lat) * t;
-        lng = a.lng + (b.lng - a.lng) * t;
+        lng = a.lng + dLngShortest * t;
       } else {
         const w1 = Math.sin((1 - t) * omega) / sinO;
         const w2 = Math.sin(t * omega) / sinO;
@@ -119,9 +122,37 @@
         lat = Math.max(-85, Math.min(85, lat + (pLat / pLen) * bulge));
         lng += (pLng / pLen) * bulge;
       }
-      pts.push({ lat, lng });
+      pts.push({ lat, lng: normalizeLng(lng) });
     }
     return pts;
+  }
+
+  // Divide rutas que cruzan el antimeridiano (+180° / -180°) para evitar líneas horizontales en Leaflet
+  function toLatLngChunks(path) {
+    if (!path || path.length === 0) return [];
+    const chunks = [];
+    let cur = [[path[0].lat, path[0].lng]];
+
+    for (let i = 1; i < path.length; i++) {
+      const prev = path[i - 1];
+      const pt = path[i];
+      const rawDiff = pt.lng - prev.lng;
+
+      if (Math.abs(rawDiff) > 180) {
+        const delta = shortestLngDelta(prev.lng, pt.lng);
+        const edgeExit = prev.lng >= 0 ? 180 : -180;
+        const edgeEnter = -edgeExit;
+        const frac = Math.abs(delta) > 1e-6 ? Math.abs(edgeExit - prev.lng) / Math.abs(delta) : 0.5;
+        const crossLat = prev.lat + (pt.lat - prev.lat) * Math.max(0, Math.min(1, frac));
+        cur.push([crossLat, edgeExit]);
+        chunks.push(cur);
+        cur = [[crossLat, edgeEnter], [pt.lat, pt.lng]];
+      } else {
+        cur.push([pt.lat, pt.lng]);
+      }
+    }
+    chunks.push(cur);
+    return chunks;
   }
 
   function formatKm(km) {
@@ -151,10 +182,6 @@
   function formatTime(s) {
     const t = Math.max(0, Math.round(s));
     return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
-  }
-
-  function toLatLngArray(path) {
-    return path.map((p) => [p.lat, p.lng]);
   }
 
   // === Estado de la aplicación ===
@@ -237,23 +264,32 @@
   let routeCache = loadRouteCache();
   let selectedStopId = null;
   let expandedStopId = null;
+  let relocatingStopId = null;
+  let renamingAdvId = null;
   let newTransport = 'plane';
   let legs = [];
   let computeRunId = 0;
   let searchRunId = 0;
+  let relocSearchRunId = 0;
   let searchTimer = null;
+  let relocSearchTimer = null;
   let flyTimer = null;
   let cinemaHintTimer = null;
+  let countdownTimer = null;
   let deferredInstallPrompt = null;
   let activeTileUrlTemplate = ESRI_TILE_URL;
-  let exportCancelled = false;
-  let lastExportUrl = null;
-  let lastExportFilename = 'mi-aventura.mp4';
+  const preloadedTileUrls = new Set();
+  let preloadRunId = 0;
+
+  // Estado de reordenado por pulsación larga
+  let dragState = null;
+  let suppressClickUntil = 0;
 
   let playback = {
     open: false,
     playing: false,
     cinema: false,
+    keepCaption: false,
     progress: 0,
     speed: 1,
     followCamera: true,
@@ -281,7 +317,7 @@
     saveState();
   }
 
-  // === Utilidades de teselas (Precarga por tramo y exportación de video) ===
+  // === Utilidades de teselas y precarga agresiva para 5x / 6x ===
   function lng2tileX(lng, z) {
     return ((lng + 180) / 360) * Math.pow(2, z);
   }
@@ -318,50 +354,93 @@
     return 13;
   }
 
-  function preloadPlaybackTiles(segments) {
-    if (!segments.length) return;
-    const keys = new Set();
-    const urls = [];
+  function getLegZoom(seg, speed = 1) {
+    if (!seg) return 6;
+    const z = targetZoom(seg.leg.distanceMeters, seg.leg.transport);
+    if (speed >= 5) return Math.min(z, 9);
+    if (speed >= 4) return Math.min(z, 11);
+    return z;
+  }
+
+  function preloadPlaybackTiles(segments, speed = 1) {
+    if (!segments || !segments.length) return;
+    const runId = ++preloadRunId;
+    const queue = [];
+    const seenBatch = new Set();
 
     const addTile = (z, tx, ty) => {
+      if (z < 2 || z > 18) return;
       const n = Math.pow(2, z);
       const wx = ((tx % n) + n) % n;
       if (ty < 0 || ty >= n) return;
-      const key = `${z}/${wx}/${ty}`;
-      if (keys.has(key)) return;
-      keys.add(key);
-      urls.push(formatTileUrl(activeTileUrlTemplate, z, wx, ty));
+      const url = formatTileUrl(activeTileUrlTemplate, z, wx, ty);
+      if (seenBatch.has(url) || preloadedTileUrls.has(url)) return;
+      seenBatch.add(url);
+      queue.push(url);
     };
+
+    const padRadius = speed >= 4 ? 2 : 1;
 
     for (const seg of segments) {
       const path = seg.leg.path;
-      const z = targetZoom(seg.leg.distanceMeters, seg.leg.transport);
-      const step = Math.max(1, Math.floor(path.length / 10));
+      const zSpeed = getLegZoom(seg, speed);
+      const zBase = getLegZoom(seg, 1);
+      const step = Math.max(1, Math.floor(path.length / 26));
+
       for (let i = 0; i < path.length; i += step) {
         const pt = path[i];
-        const cx = Math.floor(lng2tileX(pt.lng, z));
-        const cy = Math.floor(lat2tileY(pt.lat, z));
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            addTile(z, cx + dx, cy + dy);
+        const cx = Math.floor(lng2tileX(pt.lng, zSpeed));
+        const cy = Math.floor(lat2tileY(pt.lat, zSpeed));
+
+        for (let dx = -padRadius; dx <= padRadius; dx++) {
+          for (let dy = -padRadius; dy <= padRadius; dy++) {
+            addTile(zSpeed, cx + dx, cy + dy);
           }
         }
+
+        // Tesela padre z-1 para transiciones rápidas sin cuadros en blanco
+        if (zSpeed > 2) {
+          const px = Math.floor(cx / 2);
+          const py = Math.floor(cy / 2);
+          for (let dx = -1; dx <= 1; dx++) {
+            for (let dy = -1; dy <= 1; dy++) {
+              addTile(zSpeed - 1, px + dx, py + dy);
+            }
+          }
+        }
+
+        if (zBase !== zSpeed) {
+          const bx = Math.floor(lng2tileX(pt.lng, zBase));
+          const by = Math.floor(lat2tileY(pt.lat, zBase));
+          addTile(zBase, bx, by);
+        }
       }
-      if (urls.length >= 140) break;
+      if (queue.length >= 420) break;
     }
 
+    if (queue.length === 0) return;
+
+    const toFetch = queue.slice(0, 420);
     let idx = 0;
-    const pump = () => {
-      if (!playback.open || idx >= urls.length) return;
-      const batchEnd = Math.min(urls.length, idx + 4);
-      for (; idx < batchEnd; idx++) {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.src = urls[idx];
-      }
-      if (idx < urls.length) setTimeout(pump, 90);
+    const WORKERS = 8;
+
+    const worker = () => {
+      if (!playback.open || runId !== preloadRunId || idx >= toFetch.length) return;
+      const url = toFetch[idx++];
+      const img = new Image();
+      const next = () => {
+        if (preloadedTileUrls.size > 1200) preloadedTileUrls.clear();
+        preloadedTileUrls.add(url);
+        worker();
+      };
+      img.onload = next;
+      img.onerror = next;
+      img.src = url;
     };
-    pump();
+
+    for (let w = 0; w < Math.min(WORKERS, toFetch.length); w++) {
+      worker();
+    }
   }
 
   // === Inicialización estable de Leaflet ===
@@ -407,11 +486,10 @@
       minZoom: 2,
       maxZoom: 18,
       maxNativeZoom: 18,
-      keepBuffer: 4,
-      updateInterval: 80,
+      keepBuffer: 8,
+      updateInterval: 50,
       updateWhenZooming: false,
       updateWhenIdle: false,
-      crossOrigin: true,
     };
 
     const isHttp = location.protocol === 'http:' || location.protocol === 'https:';
@@ -429,6 +507,7 @@
       switchedToFallback = true;
       const fallbackUrl = isHttp ? OSM_TILE_URL : ESRI_TOPO_URL;
       activeTileUrlTemplate = fallbackUrl;
+      preloadedTileUrls.clear();
       L.tileLayer(fallbackUrl, {
         ...tileOpts,
         attribution: isHttp ? '&copy; OpenStreetMap contributors' : 'Tiles &copy; Esri',
@@ -440,14 +519,16 @@
 
     map.on('click', () => {
       if (playback.open && playback.cinema) {
+        cancelRecordCountdown();
         setCinemaMode(false);
       }
     });
 
-    // Clic derecho (o toque largo en móvil) para agregar un destino nuevo en el mapa
+    // Clic derecho (o toque largo en mapa) para agregar un destino nuevo
     map.on('contextmenu', async (e) => {
       if (playback.open) return;
-      const { lat, lng } = e.latlng;
+      const { lat } = e.latlng;
+      const lng = normalizeLng(e.latlng.lng);
       const stop = {
         id: uid('stop'),
         name: `Punto (${lat.toFixed(3)}, ${lng.toFixed(3)})`,
@@ -463,6 +544,7 @@
       updateActive((a) => a.destinations.push(stop));
       selectedStopId = stop.id;
       expandedStopId = stop.id;
+      relocatingStopId = null;
       await computeAllLegs();
 
       try {
@@ -519,6 +601,14 @@
     if (map) map.stop();
   }
 
+  function cancelRecordCountdown() {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+    $('recordCountdown')?.classList.add('hidden');
+  }
+
   function setHeaderPlayState(isPlayingMode, disabled) {
     const btn = $('playHeaderBtn');
     if (!btn) return;
@@ -529,10 +619,14 @@
     refreshIcons();
   }
 
-  function setCinemaMode(enabled) {
+  function setCinemaMode(enabled, opts = {}) {
     playback.cinema = Boolean(enabled);
+    playback.keepCaption = Boolean(enabled && opts.keepCaption);
     const appEl = $('app');
-    if (appEl) appEl.classList.toggle('cinema-mode', playback.cinema);
+    if (appEl) {
+      appEl.classList.toggle('cinema-mode', playback.cinema);
+      appEl.classList.toggle('cinema-keep-caption', playback.keepCaption);
+    }
 
     const hint = $('cinemaHint');
     if (cinemaHintTimer) {
@@ -540,7 +634,7 @@
       cinemaHintTimer = null;
     }
     if (hint) {
-      if (playback.cinema) {
+      if (playback.cinema && !opts.silent) {
         hint.classList.remove('hidden');
         cinemaHintTimer = setTimeout(() => {
           hint.classList.add('hidden');
@@ -711,9 +805,9 @@
     for (const l of legs) {
       if (l.path.length < 2) continue;
       const cfg = TRANSPORT[l.transport];
-      const latlngs = toLatLngArray(l.path);
-      L.polyline(latlngs, { color: '#ffffff', weight: cfg.weight + 4, opacity: 0.85 }).addTo(editLayerGroup);
-      L.polyline(latlngs, {
+      const chunks = toLatLngChunks(l.path);
+      L.polyline(chunks, { color: '#ffffff', weight: cfg.weight + 4, opacity: 0.85 }).addTo(editLayerGroup);
+      L.polyline(chunks, {
         color: cfg.color,
         weight: cfg.weight,
         opacity: 0.92,
@@ -747,6 +841,14 @@
       `);
       marker.on('click', () => {
         selectedStopId = s.id;
+        const cards = $('panel-itinerary')?.querySelectorAll('.stop-card');
+        if (cards) {
+          cards.forEach((c) => {
+            const isMatch = c.dataset.stopId === s.id;
+            c.classList.toggle('selected', isMatch);
+            if (isMatch) c.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          });
+        }
       });
     });
 
@@ -831,18 +933,12 @@
     const p2 = path[hi];
     const pos = {
       lat: p1.lat + (p2.lat - p1.lat) * lt,
-      lng: p1.lng + (p2.lng - p1.lng) * lt,
+      lng: normalizeLng(p1.lng + shortestLngDelta(p1.lng, p2.lng) * lt),
     };
 
     const partial = path.slice(0, lo + 1);
     partial.push(pos);
     return { partial, pos, deg: bearing(p1, path[Math.min(path.length - 1, hi + 1)]) };
-  }
-
-  function getLegZoom(seg, speed = 1) {
-    if (!seg) return 6;
-    const z = targetZoom(seg.leg.distanceMeters, seg.leg.transport);
-    return speed >= 4 ? Math.min(z, 11) : z;
   }
 
   function cleanupPlaybackLayers() {
@@ -863,13 +959,14 @@
     };
   }
 
-  function resetPlaybackToStart() {
+  function resetPlaybackToStart(autoPlay = true) {
     clearFlyState();
+    cancelRecordCountdown();
     const firstSeg = playback.segments[0];
     const p0 = firstSeg?.leg.path[0];
     const initialZoom = getLegZoom(firstSeg, playback.speed);
     playback.progress = 0;
-    playback.playing = true;
+    playback.playing = autoPlay;
     playback.lastTs = null;
     playback.activeIdx = -1;
     playback.markerKey = '';
@@ -881,9 +978,9 @@
       map.setView([p0.lat, p0.lng], initialZoom, { animate: false });
     }
     $('finaleCard').classList.add('hidden');
-    updatePlaybackFrame(0);
+    updatePlaybackFrame(0, 0.016);
     updatePlayIcon();
-    startRaf();
+    if (autoPlay) startRaf();
   }
 
   function openPlayback(startInCinema = false) {
@@ -891,6 +988,7 @@
     const cinemaOn = startInCinema === true;
 
     clearFlyState();
+    cancelRecordCountdown();
     editLayerGroup.clearLayers();
     cleanupPlaybackLayers();
 
@@ -902,6 +1000,7 @@
       open: true,
       playing: true,
       cinema: cinemaOn,
+      keepCaption: false,
       progress: 0,
       followCamera: true,
       segments,
@@ -942,15 +1041,15 @@
     $('timeTotal').textContent = formatTime(totalSec);
 
     playbackLayers.ghosts = segments.map((s) =>
-      L.polyline(toLatLngArray(s.leg.path), { color: '#94a3b8', weight: 2, opacity: 0.3 }).addTo(map)
+      L.polyline(toLatLngChunks(s.leg.path), { color: '#94a3b8', weight: 2, opacity: 0.3 }).addTo(map)
     );
 
     playbackLayers.done = segments.map((s) => {
       const cfg = TRANSPORT[s.leg.transport];
-      const latlngs = toLatLngArray(s.leg.path);
+      const chunks = toLatLngChunks(s.leg.path);
       return L.layerGroup([
-        L.polyline(latlngs, { color: '#ffffff', weight: cfg.weight + 4, opacity: 0.9 }),
-        L.polyline(latlngs, {
+        L.polyline(chunks, { color: '#ffffff', weight: cfg.weight + 4, opacity: 0.9 }),
+        L.polyline(chunks, {
           color: cfg.color,
           weight: cfg.weight,
           opacity: 0.92,
@@ -984,8 +1083,8 @@
     map.invalidateSize({ animate: false });
     map.setView([p0.lat, p0.lng], initialZoom, { animate: false });
     playback.cam = { lat: p0.lat, lng: p0.lng };
-    updatePlaybackFrame(0);
-    preloadPlaybackTiles(segments);
+    updatePlaybackFrame(0, 0.016);
+    preloadPlaybackTiles(segments, playback.speed);
 
     setTimeout(() => {
       if (map && playback.open) map.invalidateSize({ animate: false });
@@ -1001,6 +1100,7 @@
       playback.rafId = null;
     }
     clearFlyState();
+    cancelRecordCountdown();
     setCinemaMode(false);
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -1020,6 +1120,7 @@
     $('playbackTopActions').classList.add('hidden');
     $('playbackBar').classList.add('hidden');
     $('finaleCard').classList.add('hidden');
+    $('recordModal')?.classList.add('hidden');
 
     if (map) {
       map.invalidateSize({ animate: false });
@@ -1060,7 +1161,7 @@
     }
   }
 
-  function updatePlaybackFrame(p) {
+  function updatePlaybackFrame(p, dt = 0.016) {
     const segs = playback.segments;
     if (!map || !segs.length) return;
 
@@ -1089,14 +1190,14 @@
       });
       playback.activeIdx = active.legIndex;
 
-      // Zoom in automático en tramos cortos y zoom out en tramos largos
+      // Zoom in automático en tramos cortos y zoom out en tramos largos / altas velocidades
       if (active.legIndex > 0 && playback.followCamera && playback.playing) {
         const ideal = getLegZoom(active, playback.speed);
         if (playback.zoom !== null && Math.abs(ideal - playback.zoom) >= 1) {
           playback.zoom = ideal;
           playback.flying = true;
-          const flyDur = playback.speed >= 3 ? 0.4 : 0.78;
-          playback.holdSec = flyDur + 0.06;
+          const flyDur = playback.speed >= 5 ? 0.25 : playback.speed >= 3 ? 0.4 : 0.78;
+          playback.holdSec = flyDur + 0.05;
           playback.cam = { lat: sample.pos.lat, lng: sample.pos.lng };
           map.flyTo([sample.pos.lat, sample.pos.lng], ideal, { duration: flyDur, easeLinearity: 0.35 });
           if (flyTimer) clearTimeout(flyTimer);
@@ -1118,8 +1219,8 @@
       playback.styledMode = mode;
     }
 
-    playbackLayers.activeCasing.setLatLngs(toLatLngArray(sample.partial));
-    playbackLayers.activeLine.setLatLngs(toLatLngArray(sample.partial));
+    playbackLayers.activeCasing.setLatLngs(toLatLngChunks(sample.partial));
+    playbackLayers.activeLine.setLatLngs(toLatLngChunks(sample.partial));
     playbackLayers.vehicle.setLatLng([sample.pos.lat, sample.pos.lng]);
 
     const vehicleEl = playbackLayers.vehicle.getElement();
@@ -1157,23 +1258,25 @@
       playback.dwellDoneIdx !== active.legIndex
     ) {
       playback.dwellDoneIdx = active.legIndex;
-      playback.holdSec = Math.max(playback.holdSec, 0.65 / Math.min(2.5, playback.speed));
+      playback.holdSec = Math.max(playback.holdSec, 0.65 / Math.min(3.5, playback.speed));
     }
 
     if (playback.followCamera && !playback.flying) {
-      const followRate = playback.speed >= 3 ? 0.35 : 0.25;
+      const camRate = playback.speed >= 5 ? 20 : playback.speed >= 3 ? 13 : 8;
+      const alpha = 1 - Math.exp(-camRate * Math.max(0.004, dt));
+
       if (!playback.cam) {
         playback.cam = { lat: sample.pos.lat, lng: sample.pos.lng };
       } else {
         playback.cam = {
-          lat: playback.cam.lat + (sample.pos.lat - playback.cam.lat) * followRate,
-          lng: playback.cam.lng + (sample.pos.lng - playback.cam.lng) * followRate,
+          lat: playback.cam.lat + (sample.pos.lat - playback.cam.lat) * alpha,
+          lng: normalizeLng(playback.cam.lng + shortestLngDelta(playback.cam.lng, sample.pos.lng) * alpha),
         };
       }
       const curCenter = map.getCenter();
       if (
         Math.abs(curCenter.lat - playback.cam.lat) > 0.0001 ||
-        Math.abs(curCenter.lng - playback.cam.lng) > 0.0001
+        Math.abs(shortestLngDelta(curCenter.lng, playback.cam.lng)) > 0.0001
       ) {
         map.panTo([playback.cam.lat, playback.cam.lng], { animate: false });
       }
@@ -1217,7 +1320,7 @@
         ${used.map((m) => `<div style="display:flex;justify-content:space-between"><span>${TRANSPORT[m].label}</span><span class="mono" style="color:#cbd5e1">${formatKm(stats.byTransport[m].km)} · ${Math.round(stats.byTransport[m].pct)}%</span></div>`).join('')}
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">
-        <button id="finaleDownloadBtn" class="btn-primary full-width" type="button"><i data-lucide="download"></i>Descargar video</button>
+        <button id="finaleDownloadBtn" class="btn-primary full-width" type="button"><i data-lucide="download"></i>Grabar video en mi dispositivo</button>
         <div style="display:flex;gap:8px">
           <button id="replayBtn" class="btn-outline" style="flex:1;background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.2);color:#fff" type="button">Ver de nuevo</button>
           <button id="exitFinaleBtn" class="btn-outline" style="flex:1;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#fff" type="button">Volver</button>
@@ -1226,8 +1329,8 @@
     `;
     el.classList.remove('hidden');
 
-    $('finaleDownloadBtn').onclick = exportTripVideo;
-    $('replayBtn').onclick = resetPlaybackToStart;
+    $('finaleDownloadBtn').onclick = openRecordModal;
+    $('replayBtn').onclick = () => resetPlaybackToStart(true);
     $('exitFinaleBtn').onclick = closePlayback;
     refreshIcons();
   }
@@ -1250,12 +1353,12 @@
       if (playback.progress >= 1) {
         playback.progress = 1;
         playback.playing = false;
-        updatePlaybackFrame(1);
+        updatePlaybackFrame(1, dt);
         updatePlayIcon();
         showFinaleCard();
         return;
       }
-      updatePlaybackFrame(playback.progress);
+      updatePlaybackFrame(playback.progress, dt);
       playback.rafId = requestAnimationFrame(tick);
     };
     playback.rafId = requestAnimationFrame(tick);
@@ -1269,624 +1372,159 @@
     refreshIcons();
   }
 
-  // === Pantalla de carga y exportación real del video (Vertical móvil / Horizontal PC + Zoom dinámico) ===
-  function roundRectPath(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
+  // === Grabación nativa de pantalla según dispositivo ===
+  let selectedRecordPlatform = null;
+
+  const PLATFORM_GUIDES = {
+    ios: {
+      badge: 'Detectado: iPhone / iPad',
+      shortcutHint: 'Activa la grabación en tu Centro de Control',
+      html: `
+        <ol>
+          <li>Desliza hacia abajo desde la esquina superior derecha (o hacia arriba en iPhone con botón de inicio) para abrir el <strong>Centro de Control</strong>.</li>
+          <li>Toca el icono de <strong>Grabar pantalla</strong> (el círculo dentro de otro círculo) y espera la cuenta de 3 segundos.</li>
+          <li>Regresa aquí y pulsa el botón azul de abajo para reproducir el mapa limpio sin botones.</li>
+        </ol>
+        <div class="record-tip">Si no ves el botón en tu Centro de Control, actívalo en <em>Ajustes → Centro de control → Grabación de pantalla</em>.</div>
+      `,
+    },
+    android: {
+      badge: 'Detectado: Android',
+      shortcutHint: 'Activa la grabación en los Ajustes rápidos',
+      html: `
+        <ol>
+          <li>Desliza dos veces desde la parte superior de la pantalla para abrir los <strong>Ajustes rápidos</strong>.</li>
+          <li>Toca <strong>Grabación de pantalla</strong> (o <em>Screen Recorder</em>) e inicia la captura.</li>
+          <li>Pulsa el botón azul de abajo: pondremos el mapa limpio y arrancará tras 3 segundos.</li>
+        </ol>
+        <div class="record-tip">Cuando termine la ruta, detén la grabación desde la barra superior; el video se guardará directo en tu Galería.</div>
+      `,
+    },
+    windows: {
+      badge: 'Detectado: Windows PC',
+      shortcutHint: 'Pulsa Win + Alt + R para iniciar la grabación',
+      html: `
+        <ol>
+          <li>Pulsa el botón azul de abajo para entrar en pantalla completa y mapa limpio.</li>
+          <li>Durante la cuenta regresiva, presiona <span class="record-kbd">Win</span> + <span class="record-kbd">Alt</span> + <span class="record-kbd">R</span> para iniciar la grabación nativa de Windows (Xbox Game Bar).</li>
+          <li>Vuelve a pulsar <span class="record-kbd">Win</span> + <span class="record-kbd">Alt</span> + <span class="record-kbd">R</span> al finalizar para guardar el MP4 en tu carpeta <em>Videos → Capturas</em>.</li>
+        </ol>
+        <div class="record-tip">También puedes abrir la herramienta Recortes con <span class="record-kbd">Win</span> + <span class="record-kbd">Shift</span> + <span class="record-kbd">S</span> y elegir modo video.</div>
+      `,
+    },
+    mac: {
+      badge: 'Detectado: Mac',
+      shortcutHint: 'Pulsa Cmd + Shift + 5 para iniciar la grabación',
+      html: `
+        <ol>
+          <li>Pulsa el botón azul de abajo para abrir el mapa en pantalla limpia.</li>
+          <li>Presiona <span class="record-kbd">Cmd ⌘</span> + <span class="record-kbd">Shift ⇧</span> + <span class="record-kbd">5</span> para abrir el grabador nativo de macOS y haz clic en <strong>Grabar toda la pantalla</strong>.</li>
+          <li>Al terminar el viaje, pulsa el icono de detener en la barra superior de tu Mac; el video se guardará en tu Escritorio.</li>
+        </ol>
+        <div class="record-tip">Atajo rápido para detener desde teclado: <span class="record-kbd">Cmd</span> + <span class="record-kbd">Ctrl</span> + <span class="record-kbd">Esc</span>.</div>
+      `,
+    },
+  };
+
+  function detectPlatform() {
+    const ua = navigator.userAgent || '';
+    const plat = navigator.platform || '';
+    if (/iPhone|iPad|iPod/i.test(ua) || (plat === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'ios';
+    if (/Android/i.test(ua)) return 'android';
+    if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) return 'mac';
+    return 'windows';
   }
 
-  function drawCanvasVehicle(ctx, x, y, deg, mode, color) {
-    ctx.save();
-    ctx.translate(x, y);
+  function renderRecordPlatformGuide(platform) {
+    selectedRecordPlatform = platform;
+    const guide = PLATFORM_GUIDES[platform] || PLATFORM_GUIDES.windows;
+    const detected = detectPlatform();
 
-    ctx.shadowColor = 'rgba(15, 23, 42, 0.35)';
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(0, 0, 22, 0, Math.PI * 2);
-    ctx.fill();
+    $('recordDetectedBadge').textContent =
+      platform === detected ? guide.badge : `Guía para ${platform === 'ios' ? 'iPhone / iPad' : platform === 'android' ? 'Android' : platform === 'mac' ? 'Mac' : 'Windows'}`;
 
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = color;
-    ctx.stroke();
-
-    if (mode === 'plane') {
-      ctx.rotate(toRad(deg));
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.moveTo(0, -12);
-      ctx.lineTo(3, -3);
-      ctx.lineTo(12, 3);
-      ctx.lineTo(12, 6);
-      ctx.lineTo(3, 3);
-      ctx.lineTo(2, 9);
-      ctx.lineTo(6, 12);
-      ctx.lineTo(6, 14);
-      ctx.lineTo(0, 12);
-      ctx.lineTo(-6, 14);
-      ctx.lineTo(-6, 12);
-      ctx.lineTo(-2, 9);
-      ctx.lineTo(-3, 3);
-      ctx.lineTo(-12, 6);
-      ctx.lineTo(-12, 3);
-      ctx.lineTo(-3, -3);
-      ctx.closePath();
-      ctx.fill();
-    } else if (mode === 'car') {
-      ctx.fillStyle = color;
-      roundRectPath(ctx, -10, -4, 20, 8, 3);
-      ctx.fill();
-      roundRectPath(ctx, -6, -9, 12, 6, 2);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(-6, 5, 2.5, 0, Math.PI * 2);
-      ctx.arc(6, 5, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (mode === 'train') {
-      ctx.fillStyle = color;
-      roundRectPath(ctx, -8, -10, 16, 18, 4);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      roundRectPath(ctx, -5, -7, 10, 5, 1.5);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(-4, 4, 1.6, 0, Math.PI * 2);
-      ctx.arc(4, 4, 1.6, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.moveTo(-11, 2);
-      ctx.lineTo(11, 2);
-      ctx.lineTo(8, 9);
-      ctx.lineTo(-8, 9);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillRect(-6, -5, 12, 6);
-      ctx.fillRect(-2, -10, 4, 5);
-    }
-
-    ctx.restore();
-  }
-
-  function setExportUiState(mode, title, status, pct = 0) {
-    const overlay = $('exportOverlay');
-    const iconWrap = $('exportIconWrap');
-    const titleEl = $('exportTitle');
-    const statusEl = $('exportStatus');
-    const barTrack = $('exportBarTrack');
-    const barFill = $('exportBarFill');
-    const metaEl = $('exportMeta');
-    const pctEl = $('exportPct');
-    const doneActions = $('exportDoneActions');
-    const manualBtn = $('manualDownloadBtn');
-
-    if (!overlay) return;
-    overlay.classList.remove('hidden');
-
-    if (titleEl) titleEl.textContent = title;
-    if (statusEl) statusEl.textContent = status;
-
-    if (mode === 'loading') {
-      iconWrap.className = 'export-icon-wrap';
-      iconWrap.innerHTML = `<div class="export-spinner"></div>`;
-      barTrack.classList.remove('hidden');
-      metaEl.classList.remove('hidden');
-      doneActions.classList.add('hidden');
-      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-      barFill.style.width = `${clamped}%`;
-      pctEl.textContent = `${clamped}%`;
-    } else if (mode === 'done') {
-      iconWrap.className = 'export-icon-wrap done';
-      iconWrap.innerHTML = `<i data-lucide="check"></i>`;
-      barTrack.classList.add('hidden');
-      metaEl.classList.add('hidden');
-      doneActions.classList.remove('hidden');
-      if (manualBtn) manualBtn.classList.remove('hidden');
-      refreshIcons();
-    } else if (mode === 'error') {
-      iconWrap.className = 'export-icon-wrap error';
-      iconWrap.innerHTML = `<i data-lucide="x"></i>`;
-      barTrack.classList.add('hidden');
-      metaEl.classList.add('hidden');
-      doneActions.classList.remove('hidden');
-      if (manualBtn) manualBtn.classList.add('hidden');
-      refreshIcons();
-    }
-  }
-
-  function triggerExportDownload() {
-    if (!lastExportUrl) return;
-    const a = document.createElement('a');
-    a.href = lastExportUrl;
-    a.download = lastExportFilename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  async function exportTripVideo() {
-    if (!playback.segments.length) return;
-
-    if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) {
-      setExportUiState(
-        'error',
-        'Exportación no compatible',
-        'Este navegador no permite generar el archivo directo. Puedes usar el botón «Solo mapa» y grabar tu pantalla.'
-      );
-      return;
-    }
-
-    const mimeCandidates = [
-      'video/mp4;codecs=avc1.42E01E',
-      'video/mp4',
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8',
-      'video/webm',
-    ];
-    const mimeType = mimeCandidates.find((m) => {
-      try {
-        return MediaRecorder.isTypeSupported(m);
-      } catch {
-        return false;
-      }
+    document.querySelectorAll('#recordPlatformTabs .record-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.platform === platform);
     });
 
-    if (!mimeType) {
-      setExportUiState(
-        'error',
-        'Formato no compatible',
-        'Tu navegador no soporta grabación de video en Canvas. Usa «Solo mapa» para grabar pantalla.'
-      );
-      return;
-    }
+    $('recordStepsBody').innerHTML = guide.html;
+  }
 
-    if (lastExportUrl) {
-      URL.revokeObjectURL(lastExportUrl);
-      lastExportUrl = null;
-    }
-
+  function openRecordModal() {
+    if (!playback.segments.length) return;
     playback.playing = false;
     updatePlayIcon();
-    exportCancelled = false;
-
-    // Vertical en celular (720x1280) / Horizontal en PC (1280x720)
-    const isPortrait = window.innerHeight > window.innerWidth || window.innerWidth < 768;
-    const W = isPortrait ? 720 : 1280;
-    const H = isPortrait ? 1280 : 720;
-    const formatLabel = isPortrait ? 'vertical (720×1280)' : 'horizontal (1280×720)';
-
-    setExportUiState('loading', 'Creando tu video...', `Preparando formato ${formatLabel}...`, 2);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext('2d');
-
-    const segs = playback.segments;
-    const stops = activeAdv().destinations;
-    const exportSpeed = Math.max(1, playback.speed);
-
-    // 1) Precargar teselas por tramo en su zoom correspondiente + zoom padre de respaldo
-    const tileCache = new Map();
-    const neededTiles = [];
-    const seenTiles = new Set();
-
-    const registerTile = (z, tx, ty) => {
-      if (z < 2 || z > 18) return;
-      const n = Math.pow(2, z);
-      const wx = ((tx % n) + n) % n;
-      if (ty < 0 || ty >= n) return;
-      const key = `${z}/${wx}/${ty}`;
-      if (seenTiles.has(key)) return;
-      seenTiles.add(key);
-      neededTiles.push({ key, url: formatTileUrl(activeTileUrlTemplate, z, wx, ty) });
-    };
-
-    const halfTilesX = Math.ceil(W / 512) + 1;
-    const halfTilesY = Math.ceil(H / 512) + 1;
-
-    for (let sIdx = 0; sIdx < segs.length; sIdx++) {
-      const seg = segs[sIdx];
-      const z = getLegZoom(seg, 1);
-      const step = Math.max(1, Math.floor(seg.leg.path.length / 16));
-      for (let i = 0; i < seg.leg.path.length; i += step) {
-        const pt = seg.leg.path[i];
-        const cx = Math.floor(lng2tileX(pt.lng, z));
-        const cy = Math.floor(lat2tileY(pt.lat, z));
-        for (let dx = -halfTilesX; dx <= halfTilesX; dx++) {
-          for (let dy = -halfTilesY; dy <= halfTilesY; dy++) {
-            registerTile(z, cx + dx, cy + dy);
-          }
-        }
-        // Tesela padre (z - 1) para transiciones fluidas
-        if (z > 3) {
-          registerTile(z - 1, Math.floor(cx / 2), Math.floor(cy / 2));
-        }
-      }
-    }
-
-    const maxTiles = neededTiles.slice(0, 240);
-    let loadedCount = 0;
-    const loadOneTile = (item) =>
-      new Promise((resolve) => {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        const timer = setTimeout(() => {
-          loadedCount++;
-          resolve();
-        }, 4500);
-        img.onload = () => {
-          clearTimeout(timer);
-          tileCache.set(item.key, img);
-          loadedCount++;
-          resolve();
-        };
-        img.onerror = () => {
-          clearTimeout(timer);
-          loadedCount++;
-          resolve();
-        };
-        img.src = item.url;
-      });
-
-    for (let i = 0; i < maxTiles.length; i += 8) {
-      if (exportCancelled) {
-        $('exportOverlay').classList.add('hidden');
-        return;
-      }
-      await Promise.all(maxTiles.slice(i, i + 8).map(loadOneTile));
-      setExportUiState(
-        'loading',
-        'Creando tu video...',
-        `Cargando mapa ${formatLabel} (${loadedCount}/${maxTiles.length})...`,
-        2 + (loadedCount / Math.max(1, maxTiles.length)) * 28
-      );
-    }
-
-    if (exportCancelled) {
-      $('exportOverlay').classList.add('hidden');
-      return;
-    }
-
-    // 2) Iniciar MediaRecorder
-    const stream = canvas.captureStream(30);
-    const chunks = [];
-    let recorder;
-    try {
-      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4500000 });
-    } catch {
-      recorder = new MediaRecorder(stream, { mimeType });
-    }
-
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-
-    const recordingDone = new Promise((resolve) => {
-      recorder.onstop = () => resolve();
-    });
-
-    const projectPt = (lat, lng, centerX, centerY, z) => ({
-      x: W / 2 + (lng2tileX(lng, z) - centerX) * 256,
-      y: H / 2 + (lat2tileY(lat, z) - centerY) * 256,
-    });
-
-    const drawStrokePath = (pts, centerX, centerY, z, mode, isGhost = false) => {
-      if (pts.length < 2) return;
-      const cfg = TRANSPORT[mode];
-
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      ctx.beginPath();
-      pts.forEach((pt, idx) => {
-        const p = projectPt(pt.lat, pt.lng, centerX, centerY, z);
-        if (idx === 0) ctx.moveTo(p.x, p.y);
-        else ctx.lineTo(p.x, p.y);
-      });
-
-      if (isGhost) {
-        ctx.strokeStyle = 'rgba(100, 116, 139, 0.3)';
-        ctx.lineWidth = 3;
-        ctx.stroke();
-        ctx.restore();
-        return;
-      }
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = cfg.weight + 5;
-      ctx.stroke();
-
-      ctx.setLineDash(cfg.dashed ? (mode === 'plane' ? [12, 14] : [8, 12]) : []);
-      ctx.strokeStyle = cfg.color;
-      ctx.lineWidth = cfg.weight + 1;
-      ctx.stroke();
-      ctx.restore();
-    };
-
-    let exportZoom = getLegZoom(segs[0], 1);
-    let exportCamLat = segs[0].leg.path[0].lat;
-    let exportCamLng = segs[0].leg.path[0].lng;
-
-    const renderCanvasFrame = (p, dt = 0.033) => {
-      const clamped = Math.max(0, Math.min(1, p));
-      const active = segs.find((s) => clamped >= s.startT && clamped <= s.endT) || segs[segs.length - 1];
-      const span = active.endT - active.startT;
-      const rawLt = span > 0 ? Math.max(0, Math.min(1, (clamped - active.startT) / span)) : 1;
-      const lt = easeInOut(rawLt);
-      const sample = samplePath(active.leg.path, active.cum, lt);
-      const mode = active.leg.transport;
-      const cfg = TRANSPORT[mode];
-
-      // Interpolación suave de cámara y zoom dinámico por distancia
-      const idealZ = getLegZoom(active, 1);
-      exportZoom += (idealZ - exportZoom) * Math.min(1, dt * 2.8);
-      exportCamLat += (sample.pos.lat - exportCamLat) * Math.min(1, dt * 7);
-      exportCamLng += (sample.pos.lng - exportCamLng) * Math.min(1, dt * 7);
-
-      const z = exportZoom;
-      const zi = Math.max(2, Math.min(18, Math.round(z)));
-      const scale = Math.pow(2, z - zi);
-      const tilePx = 256 * scale;
-
-      const centerX = lng2tileX(exportCamLng, z);
-      const centerY = lat2tileY(exportCamLat, z);
-      const centerX_zi = centerX / scale;
-      const centerY_zi = centerY / scale;
-
-      ctx.fillStyle = '#dbeafe';
-      ctx.fillRect(0, 0, W, H);
-
-      const n = Math.pow(2, zi);
-      const minTx = Math.floor(centerX_zi - W / (2 * tilePx)) - 1;
-      const maxTx = Math.floor(centerX_zi + W / (2 * tilePx)) + 1;
-      const minTy = Math.floor(centerY_zi - H / (2 * tilePx)) - 1;
-      const maxTy = Math.floor(centerY_zi + H / (2 * tilePx)) + 1;
-
-      for (let tx = minTx; tx <= maxTx; tx++) {
-        for (let ty = minTy; ty <= maxTy; ty++) {
-          if (ty < 0 || ty >= n) continue;
-          const wx = ((tx % n) + n) % n;
-          const dx = W / 2 + (tx - centerX_zi) * tilePx;
-          const dy = H / 2 + (ty - centerY_zi) * tilePx;
-
-          const img = tileCache.get(`${zi}/${wx}/${ty}`);
-          if (img) {
-            ctx.drawImage(img, Math.floor(dx), Math.floor(dy), Math.ceil(tilePx) + 1, Math.ceil(tilePx) + 1);
-          } else if (zi > 2) {
-            const pwx = Math.floor(wx / 2);
-            const pty = Math.floor(ty / 2);
-            const parentImg = tileCache.get(`${zi - 1}/${pwx}/${pty}`);
-            if (parentImg) {
-              const sw = parentImg.width / 2;
-              const sh = parentImg.height / 2;
-              ctx.drawImage(
-                parentImg,
-                (wx % 2) * sw,
-                (ty % 2) * sh,
-                sw,
-                sh,
-                Math.floor(dx),
-                Math.floor(dy),
-                Math.ceil(tilePx) + 1,
-                Math.ceil(tilePx) + 1
-              );
-            }
-          }
-        }
-      }
-
-      segs.forEach((s, i) => {
-        if (i < active.legIndex) {
-          drawStrokePath(s.leg.path, centerX, centerY, z, s.leg.transport, false);
-        } else if (i > active.legIndex) {
-          drawStrokePath(s.leg.path, centerX, centerY, z, s.leg.transport, true);
-        }
-      });
-      drawStrokePath(sample.partial, centerX, centerY, z, mode, false);
-
-      const arrived = rawLt >= 0.9 || clamped >= 1;
-      const justLeftStart = active.legIndex === 0 && rawLt <= 0.12;
-      const arrivalIdx = arrived ? active.legIndex + 1 : justLeftStart ? 0 : -1;
-      const visibleCount = clamped >= 1 ? stops.length : active.legIndex + (arrived ? 2 : 1);
-
-      for (let i = 0; i < Math.min(visibleCount, stops.length); i++) {
-        const s = stops[i];
-        const pt = projectPt(s.lat, s.lng, centerX, centerY, z);
-        if (pt.x < -100 || pt.x > W + 100 || pt.y < -100 || pt.y > H + 100) continue;
-
-        const isStart = i === 0;
-        const isEnd = i === stops.length - 1 && stops.length > 1;
-        const bg = isStart ? '#0f172a' : isEnd ? '#1d4ed8' : TRANSPORT[s.transportFromPrev].color;
-        const isHL = i === arrivalIdx;
-
-        ctx.save();
-        ctx.font = isHL ? '700 14px "Plus Jakarta Sans", sans-serif' : '700 12px "Plus Jakarta Sans", sans-serif';
-        const labelText = isHL && s.country ? `${s.name} · ${s.country}` : s.name;
-        const tw = ctx.measureText(labelText).width;
-        const bw = Math.min(W - 40, tw + 22);
-        const bh = isHL ? 40 : 26;
-        const bx = Math.max(16, Math.min(W - bw - 16, pt.x - bw / 2));
-        const by = pt.y - 20 - bh;
-
-        ctx.shadowColor = 'rgba(15, 23, 42, 0.25)';
-        ctx.shadowBlur = 8;
-        ctx.fillStyle = isHL ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.95)';
-        roundRectPath(ctx, bx, by, bw, bh, 10);
-        ctx.fill();
-
-        ctx.shadowBlur = 0;
-        ctx.textAlign = 'center';
-        const labelCenterX = bx + bw / 2;
-        if (isHL) {
-          ctx.fillStyle = '#7dd3fc';
-          ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
-          ctx.fillText(isStart ? 'Inicio del viaje' : `Destino ${i + 1}`, labelCenterX, by + 15, bw - 16);
-          ctx.fillStyle = '#ffffff';
-          ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
-          ctx.fillText(labelText, labelCenterX, by + 31, bw - 16);
-        } else {
-          ctx.fillStyle = '#0f172a';
-          ctx.fillText(labelText, labelCenterX, by + 17, bw - 16);
-        }
-        ctx.restore();
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, isHL ? 16 : 14, 0, Math.PI * 2);
-        ctx.fillStyle = bg;
-        ctx.fill();
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = '#ffffff';
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '800 13px "Plus Jakarta Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(i + 1), pt.x, pt.y + 1);
-        ctx.restore();
-      }
-
-      const vp = projectPt(sample.pos.lat, sample.pos.lng, centerX, centerY, z);
-      drawCanvasVehicle(ctx, vp.x, vp.y, sample.deg, mode, cfg.color);
-
-      // HUD adaptable a formato horizontal o vertical
-      const legKm = active.leg.distanceMeters / 1000;
-      const traveled = active.distBeforeKm + legKm * lt;
-      const fromStop = stops[active.legIndex];
-      const toStop = stops[active.legIndex + 1];
-
-      const hudW = isPortrait ? W - 40 : 440;
-      const hudX = isPortrait ? 20 : 24;
-      const hudY = isPortrait ? 40 : 24;
-
-      ctx.save();
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-      roundRectPath(ctx, hudX, hudY, hudW, 84, 14);
-      ctx.fill();
-
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(activeAdv().title, hudX + 16, hudY + 24, hudW - 120);
-
-      ctx.textAlign = 'right';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 13px "JetBrains Mono", monospace';
-      ctx.fillText(formatKm(traveled), hudX + hudW - 16, hudY + 24);
-
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '800 17px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(`${fromStop.name} → ${toStop.name}`, hudX + 16, hudY + 50, hudW - 32);
-
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(`${cfg.label} · ${formatKm(legKm)} · ${formatDur(active.leg.durationHours)}`, hudX + 16, hudY + 70, hudW - 32);
-
-      ctx.textAlign = 'right';
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
-      ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText('MyTravelMap', W - 24, H - 22);
-      ctx.restore();
-    };
-
-    renderCanvasFrame(0, 0.033);
-    recorder.start(250);
-
-    let exportProgress = 0;
-    let lastNow = null;
-    let holdHold = 0;
-    let doneDwell = -1;
-
-    await new Promise((resolve) => {
-      const stepFrame = (now) => {
-        if (exportCancelled) {
-          resolve();
-          return;
-        }
-        if (lastNow === null) lastNow = now;
-        const dt = Math.min(0.08, (now - lastNow) / 1000);
-        lastNow = now;
-
-        const curSeg = segs.find((s) => exportProgress >= s.startT && exportProgress <= s.endT) || segs[segs.length - 1];
-        const span = curSeg.endT - curSeg.startT;
-        const rawLt = span > 0 ? (exportProgress - curSeg.startT) / span : 1;
-
-        if (rawLt >= 0.9 && curSeg.legIndex < segs.length - 1 && doneDwell !== curSeg.legIndex) {
-          doneDwell = curSeg.legIndex;
-          holdHold = 0.55 / Math.min(2, exportSpeed);
-        }
-
-        if (holdHold > 0) {
-          holdHold = Math.max(0, holdHold - dt);
-        } else {
-          exportProgress += (dt * exportSpeed) / playback.totalSec;
-        }
-
-        const clampedP = Math.min(1, exportProgress);
-        renderCanvasFrame(clampedP, dt);
-        setExportUiState(
-          'loading',
-          'Creando tu video...',
-          `Grabando tramo ${curSeg.legIndex + 1} de ${segs.length} (${formatLabel})...`,
-          30 + clampedP * 68
-        );
-
-        if (clampedP >= 1) {
-          setTimeout(resolve, 850);
-          return;
-        }
-        requestAnimationFrame(stepFrame);
-      };
-      requestAnimationFrame(stepFrame);
-    });
-
-    setExportUiState('loading', 'Creando tu video...', 'Finalizando archivo de video...', 99);
-    if (recorder.state !== 'inactive') recorder.stop();
-    await recordingDone;
-    stream.getTracks().forEach((t) => t.stop());
-
-    if (exportCancelled || chunks.length === 0) {
-      $('exportOverlay').classList.add('hidden');
-      return;
-    }
-
-    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-    const blob = new Blob(chunks, { type: mimeType });
-    lastExportUrl = URL.createObjectURL(blob);
-    const safeTitle =
-      (activeAdv().title || 'mi-aventura')
-        .toLowerCase()
-        .replace(/[^a-z0-9-_]+/gi, '-')
-        .replace(/^-|-$/g, '') || 'mi-aventura';
-    lastExportFilename = `${safeTitle}-${isPortrait ? 'vertical' : 'horizontal'}.${ext}`;
-
-    triggerExportDownload();
-    setExportUiState(
-      'done',
-      '¡Video listo!',
-      `Formato ${formatLabel} · ${lastExportFilename}. Si no inició la descarga, pulsa «Guardar video».`
-    );
+    const detected = detectPlatform();
+    renderRecordPlatformGuide(detected);
+    $('recordModal').classList.remove('hidden');
+    refreshIcons();
   }
 
-  // === Paneles de interfaz ===
+  async function startCleanRecordSequence() {
+    const platform = selectedRecordPlatform || detectPlatform();
+    const keepCaption = Boolean($('recordKeepCaption')?.checked);
+    const guide = PLATFORM_GUIDES[platform] || PLATFORM_GUIDES.windows;
+
+    $('recordModal').classList.add('hidden');
+    $('finaleCard').classList.add('hidden');
+
+    if ((platform === 'windows' || platform === 'mac') && document.documentElement.requestFullscreen && !document.fullscreenElement) {
+      try {
+        await $('app').requestFullscreen();
+      } catch {}
+    }
+
+    setCinemaMode(true, { silent: true, keepCaption });
+    resetPlaybackToStart(false);
+    preloadPlaybackTiles(playback.segments, playback.speed);
+
+    if (map) {
+      setTimeout(() => {
+        if (map && playback.open) map.invalidateSize({ animate: false });
+      }, 80);
+    }
+
+    cancelRecordCountdown();
+    const box = $('recordCountdown');
+    const numEl = $('countdownNum');
+    const subEl = $('countdownSub');
+
+    let left = 3;
+    numEl.textContent = String(left);
+    subEl.textContent = guide.shortcutHint;
+    box.classList.remove('hidden');
+
+    countdownTimer = setInterval(() => {
+      left -= 1;
+      if (left > 0) {
+        numEl.textContent = String(left);
+      } else {
+        cancelRecordCountdown();
+        if (playback.open) {
+          playback.playing = true;
+          playback.lastTs = null;
+          updatePlayIcon();
+          startRaf();
+        }
+      }
+    }, 1000);
+  }
+
+  // === Paneles de interfaz (con preservación exacta de scroll y buscador) ===
   function renderItinerary() {
     const adv = activeAdv();
     const stats = computeStats();
     const container = $('panel-itinerary');
     if (!container) return;
+
+    // Preservar posición del scroll y estado del buscador principal antes de actualizar el DOM
+    const prevScrollEl = container.querySelector('.panel-scroll');
+    const savedScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+    const prevSearchEl = $('placeSearch');
+    const savedSearchVal = prevSearchEl ? prevSearchEl.value : '';
+    const wasSearchFocused = prevSearchEl && document.activeElement === prevSearchEl;
+    const savedSelStart = wasSearchFocused ? prevSearchEl.selectionStart : null;
+    const savedSelEnd = wasSearchFocused ? prevSearchEl.selectionEnd : null;
 
     const stopsHtml =
       adv.destinations.length === 0
@@ -1895,10 +1533,12 @@
             <h3>Empieza tu itinerario</h3>
             <p>Busca una ciudad, lugar o pega un enlace de Google Maps arriba. También puedes hacer clic derecho en el mapa.</p>
           </div>`
-        : adv.destinations
+        : `${adv.destinations.length > 1 ? `<p class="reorder-tip"><i data-lucide="grip-vertical"></i>Mantén presionada una parada para moverla de posición</p>` : ''}
+          ${adv.destinations
             .map((s, idx) => {
               const leg = idx > 0 ? legs[idx - 1] : null;
               const isExp = expandedStopId === s.id;
+              const isReloc = relocatingStopId === s.id;
               const cfg = TRANSPORT[s.transportFromPrev];
               const bg =
                 idx === 0
@@ -1917,8 +1557,9 @@
                     ${leg ? `<span class="mono">· ${formatKm(leg.distanceMeters / 1000)} · ${formatDur(leg.durationHours)}</span>` : ''}
                   </div>
                 ` : ''}
-                <div class="stop-card ${selectedStopId === s.id ? 'selected' : ''}">
+                <div class="stop-card ${selectedStopId === s.id ? 'selected' : ''}" data-stop-idx="${idx}" data-stop-id="${s.id}">
                   <div class="stop-head">
+                    ${adv.destinations.length > 1 ? `<span class="drag-grip" aria-hidden="true" title="Mantén presionado para reordenar"><i data-lucide="grip-vertical"></i></span>` : ''}
                     <button type="button" class="stop-num" style="background:${bg}" data-focus-id="${s.id}">${idx + 1}</button>
                     <button type="button" class="stop-info" data-toggle-id="${s.id}">
                       <div class="stop-title-row">
@@ -1932,9 +1573,36 @@
                   ${isExp ? `
                     <div class="stop-editor">
                       <div>
-                        <label class="field-label">Nombre del lugar</label>
+                        <label class="field-label">Nombre visible</label>
                         <input type="text" class="input-sm" data-name-id="${s.id}" value="${esc(s.name)}" placeholder="Nombre de la parada" />
                       </div>
+
+                      <div class="relocate-section">
+                        <div class="relocate-header">
+                          <span class="relocate-current">
+                            <i data-lucide="map-pin"></i>
+                            <span>${esc(s.country || 'Ubicación fijada en el mapa')}</span>
+                          </span>
+                          <button type="button" class="btn-outline btn-xs" data-reloc-toggle="${s.id}">
+                            <i data-lucide="${isReloc ? 'x' : 'search'}"></i>
+                            <span>${isReloc ? 'Cerrar' : 'Cambiar ubicación'}</span>
+                          </button>
+                        </div>
+                        ${isReloc ? `
+                          <div class="search-wrap relocate-search-wrap" data-reloc-box="${s.id}">
+                            <i data-lucide="search" class="search-icon"></i>
+                            <input
+                              type="text"
+                              class="search-input input-reloc"
+                              data-reloc-input="${s.id}"
+                              placeholder="Buscar el lugar correcto o enlace de Maps..."
+                              autocomplete="off"
+                            />
+                            <div class="search-results hidden" data-reloc-results="${s.id}"></div>
+                          </div>
+                        ` : ''}
+                      </div>
+
                       <div class="date-grid">
                         <div>
                           <label class="field-label">Llegada</label>
@@ -1961,12 +1629,12 @@
                 </div>
               `;
             })
-            .join('');
+            .join('')}`;
 
     container.innerHTML = `
       <div class="panel-head">
         <h2 id="advTitleDisplay" class="panel-title" title="Clic para renombrar">${esc(adv.title)}</h2>
-        <div class="panel-sub"><span class="mono">${formatKm(stats.totalKm)}</span> · ${adv.destinations.length} ${adv.destinations.length === 1 ? 'destino' : 'destinos'}${stats.countries.length ? ` · ${stats.countries.length} ${stats.countries.length === 1 ? 'país' : 'países'}` : ''}</div>
+        <div id="itinerarySummarySub" class="panel-sub"><span class="mono">${formatKm(stats.totalKm)}</span> · ${adv.destinations.length} ${adv.destinations.length === 1 ? 'destino' : 'destinos'}${stats.countries.length ? ` · ${stats.countries.length} ${stats.countries.length === 1 ? 'país' : 'países'}` : ''}</div>
       </div>
 
       <div class="search-section">
@@ -2005,6 +1673,27 @@
       ` : ''}
     `;
 
+    // Restaurar scroll exacto y texto del buscador principal
+    const nextScrollEl = container.querySelector('.panel-scroll');
+    if (nextScrollEl && savedScrollTop > 0) {
+      nextScrollEl.scrollTop = savedScrollTop;
+    }
+
+    const searchInput = $('placeSearch');
+    const resultsBox = $('searchResults');
+    const clearBtn = $('clearSearchBtn');
+
+    if (savedSearchVal) {
+      searchInput.value = savedSearchVal;
+      clearBtn.classList.remove('hidden');
+      if (wasSearchFocused) {
+        searchInput.focus();
+        if (savedSelStart !== null && savedSelEnd !== null) {
+          searchInput.setSelectionRange(savedSelStart, savedSelEnd);
+        }
+      }
+    }
+
     $('advTitleDisplay').onclick = () => {
       const h = $('advTitleDisplay');
       const input = document.createElement('input');
@@ -2025,10 +1714,6 @@
         if (e.key === 'Escape') { done = true; renderAllPanels(); }
       };
     };
-
-    const searchInput = $('placeSearch');
-    const resultsBox = $('searchResults');
-    const clearBtn = $('clearSearchBtn');
 
     searchInput.oninput = () => {
       const q = searchInput.value.trim();
@@ -2073,8 +1758,12 @@
     container.querySelectorAll('[data-new-mode]').forEach((btn) => {
       btn.onclick = () => {
         newTransport = btn.dataset.newMode;
-        renderItinerary();
-        refreshIcons();
+        container.querySelectorAll('[data-new-mode]').forEach((x) => {
+          const m = x.dataset.newMode;
+          const isAct = m === newTransport;
+          x.classList.toggle('active', isAct);
+          x.style.color = isAct ? TRANSPORT[m].color : '';
+        });
       };
     });
 
@@ -2091,8 +1780,25 @@
 
     container.querySelectorAll('[data-focus-id]').forEach((b) => {
       b.onclick = () => {
+        if (Date.now() < suppressClickUntil) return;
         selectedStopId = b.dataset.focusId;
         const s = adv.destinations.find((x) => x.id === selectedStopId);
+        if (s && map) map.panTo([s.lat, s.lng], { animate: true });
+        renderEditMap();
+        container.querySelectorAll('.stop-card').forEach((c) => {
+          c.classList.toggle('selected', c.dataset.stopId === selectedStopId);
+        });
+      };
+    });
+
+    container.querySelectorAll('[data-toggle-id]').forEach((b) => {
+      b.onclick = () => {
+        if (Date.now() < suppressClickUntil) return;
+        const id = b.dataset.toggleId;
+        selectedStopId = id;
+        expandedStopId = expandedStopId === id ? null : id;
+        if (expandedStopId !== id) relocatingStopId = null;
+        const s = adv.destinations.find((x) => x.id === id);
         if (s && map) map.panTo([s.lat, s.lng], { animate: true });
         renderEditMap();
         renderItinerary();
@@ -2100,58 +1806,138 @@
       };
     });
 
-    container.querySelectorAll('[data-toggle-id]').forEach((b) => {
-      b.onclick = () => {
-        const id = b.dataset.toggleId;
-        selectedStopId = id;
-        expandedStopId = expandedStopId === id ? null : id;
-        const s = adv.destinations.find((x) => x.id === id);
-        if (s && map) map.panTo([s.lat, s.lng], { animate: true });
+    // Cambiar ubicación de un lugar existente buscando nuevamente
+    container.querySelectorAll('[data-reloc-toggle]').forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.dataset.relocToggle;
+        relocatingStopId = relocatingStopId === id ? null : id;
         renderItinerary();
         refreshIcons();
+        if (relocatingStopId === id) {
+          const inp = container.querySelector(`[data-reloc-input="${id}"]`);
+          if (inp) inp.focus();
+        }
       };
     });
 
+    container.querySelectorAll('[data-reloc-input]').forEach((inp) => {
+      const stopId = inp.dataset.relocInput;
+      const box = container.querySelector(`[data-reloc-results="${stopId}"]`);
+      inp.oninput = () => {
+        const q = inp.value.trim();
+        clearTimeout(relocSearchTimer);
+        if (q.length < 2) {
+          relocSearchRunId++;
+          box.classList.add('hidden');
+          return;
+        }
+        relocSearchTimer = setTimeout(() => {
+          fetchPlaces(
+            q,
+            box,
+            inp,
+            (item) => {
+              updateActive((a) => {
+                const target = a.destinations.find((x) => x.id === stopId);
+                if (!target) return;
+                target.name = item.name;
+                target.country = item.country || '';
+                target.lat = item.lat;
+                target.lng = item.lng;
+              });
+              selectedStopId = stopId;
+              relocatingStopId = null;
+              if (map) map.panTo([item.lat, item.lng], { animate: true });
+              computeAllLegs();
+            },
+            true
+          );
+        }, 360);
+      };
+      inp.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          const first = box.querySelector('.search-item');
+          if (first) {
+            e.preventDefault();
+            first.click();
+          }
+        } else if (e.key === 'Escape') {
+          box.classList.add('hidden');
+        }
+      };
+    });
+
+    // Edición de nombre, fechas y notas sin perder la posición de scroll
     container.querySelectorAll('[data-name-id]').forEach((inp) => {
+      const stopId = inp.dataset.nameId;
       inp.oninput = () => {
         const nextName = inp.value;
         updateActive((a) => {
-          const d = a.destinations.find((x) => x.id === inp.dataset.nameId);
+          const d = a.destinations.find((x) => x.id === stopId);
           if (d) d.name = nextName;
         });
         const cardTitle = inp.closest('.stop-card')?.querySelector('.stop-name');
         if (cardTitle) cardTitle.textContent = nextName || 'Destino';
       };
       inp.onchange = () => {
-        if (!inp.value.trim()) {
-          updateActive((a) => {
-            const d = a.destinations.find((x) => x.id === inp.dataset.nameId);
-            if (d) d.name = 'Destino';
-          });
-        }
-        computeAllLegs();
+        const finalName = inp.value.trim() || 'Destino';
+        if (!inp.value.trim()) inp.value = finalName;
+        updateActive((a) => {
+          const d = a.destinations.find((x) => x.id === stopId);
+          if (d) d.name = finalName;
+        });
+        const idx = adv.destinations.findIndex((x) => x.id === stopId);
+        if (idx > 0 && legs[idx - 1]) legs[idx - 1].toName = finalName;
+        if (idx >= 0 && legs[idx]) legs[idx].fromName = finalName;
+        renderEditMap();
+        renderStats();
+        renderAdventures();
+        refreshIcons();
       };
     });
 
+    const syncStopMetaDom = (stopId) => {
+      const d = activeAdv().destinations.find((x) => x.id === stopId);
+      const card = container.querySelector(`.stop-card[data-stop-id="${stopId}"]`);
+      const metaEl = card?.querySelector('.stop-meta');
+      if (d && metaEl) {
+        metaEl.innerHTML = `${esc(d.country || 'Destino')}${d.arrivalDate ? ` · <span class="mono">${formatDate(d.arrivalDate)}</span>` : ''}`;
+      }
+      renderStats();
+      refreshIcons();
+    };
+
     container.querySelectorAll('[data-arr-id]').forEach((inp) => {
       inp.onchange = () => {
+        const stopId = inp.dataset.arrId;
         updateActive((a) => {
-          const d = a.destinations.find((x) => x.id === inp.dataset.arrId);
-          if (d) d.arrivalDate = inp.value;
+          const d = a.destinations.find((x) => x.id === stopId);
+          if (!d) return;
+          d.arrivalDate = inp.value;
+          if (d.departureDate && d.arrivalDate && d.departureDate < d.arrivalDate) {
+            d.departureDate = d.arrivalDate;
+            const depInp = container.querySelector(`[data-dep-id="${stopId}"]`);
+            if (depInp) depInp.value = d.departureDate;
+          }
         });
-        renderStats();
-        refreshIcons();
+        syncStopMetaDom(stopId);
       };
     });
 
     container.querySelectorAll('[data-dep-id]').forEach((inp) => {
       inp.onchange = () => {
+        const stopId = inp.dataset.depId;
         updateActive((a) => {
-          const d = a.destinations.find((x) => x.id === inp.dataset.depId);
-          if (d) d.departureDate = inp.value;
+          const d = a.destinations.find((x) => x.id === stopId);
+          if (!d) return;
+          d.departureDate = inp.value;
+          if (d.arrivalDate && d.departureDate && d.departureDate < d.arrivalDate) {
+            d.arrivalDate = d.departureDate;
+            const arrInp = container.querySelector(`[data-arr-id="${stopId}"]`);
+            if (arrInp) arrInp.value = d.arrivalDate;
+          }
         });
-        renderStats();
-        refreshIcons();
+        syncStopMetaDom(stopId);
       };
     });
 
@@ -2167,13 +1953,7 @@
     container.querySelectorAll('[data-move]').forEach((b) => {
       b.onclick = () => {
         const [idx, dir] = b.dataset.move.split(':').map(Number);
-        updateActive((a) => {
-          const next = idx + dir;
-          if (next < 0 || next >= a.destinations.length) return;
-          const [moved] = a.destinations.splice(idx, 1);
-          a.destinations.splice(next, 0, moved);
-        });
-        computeAllLegs();
+        moveStopOrder(idx, idx + dir);
       };
     });
 
@@ -2182,6 +1962,7 @@
         const id = b.dataset.delId;
         updateActive((a) => (a.destinations = a.destinations.filter((d) => d.id !== id)));
         if (expandedStopId === id) expandedStopId = null;
+        if (relocatingStopId === id) relocatingStopId = null;
         if (selectedStopId === id) selectedStopId = null;
         computeAllLegs();
       };
@@ -2193,7 +1974,17 @@
     if (cBtn) cBtn.onclick = () => openPlayback(true);
   }
 
-  function renderSearchSuggestions(items, box, input) {
+  function moveStopOrder(fromIdx, toIdx) {
+    const len = activeAdv().destinations.length;
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= len || toIdx >= len) return;
+    updateActive((a) => {
+      const [moved] = a.destinations.splice(fromIdx, 1);
+      a.destinations.splice(toIdx, 0, moved);
+    });
+    computeAllLegs();
+  }
+
+  function renderSearchSuggestions(items, box, input, onSelect) {
     box.innerHTML = items
       .map(
         (it, idx) =>
@@ -2206,6 +1997,11 @@
       btn.onclick = () => {
         const it = items[Number(btn.dataset.resIdx)];
         if (!it) return;
+        box.classList.add('hidden');
+        if (typeof onSelect === 'function') {
+          onSelect(it);
+          return;
+        }
         const stop = {
           id: uid('stop'),
           name: it.name,
@@ -2223,14 +2019,13 @@
         input.value = '';
         const clearBtn = $('clearSearchBtn');
         if (clearBtn) clearBtn.classList.add('hidden');
-        box.classList.add('hidden');
         computeAllLegs().then(fitAllStops);
       };
     });
   }
 
-  async function fetchPlaces(query, box, input) {
-    const currentRun = ++searchRunId;
+  async function fetchPlaces(query, box, input, onSelect = null, isReloc = false) {
+    const currentRun = isReloc ? ++relocSearchRunId : ++searchRunId;
     box.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:#64748b">Buscando...</div>`;
     box.classList.remove('hidden');
 
@@ -2242,7 +2037,7 @@
     const matchedCoords = gmapsPinMatch || gmapsAtMatch || gmapsQMatch || coordMatch;
     if (matchedCoords) {
       const lat = parseFloat(matchedCoords[1]);
-      const lng = parseFloat(matchedCoords[2]);
+      const lng = normalizeLng(parseFloat(matchedCoords[2]));
       if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
         const nameMatch = query.match(/\/maps\/place\/([^/@?]+)/);
         let parsedName = `Ubicación (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
@@ -2256,7 +2051,7 @@
           [
             {
               name: parsedName,
-              sub: 'Coordenadas / enlace de Google Maps — clic para añadir',
+              sub: 'Coordenadas / enlace de Google Maps — clic para usar',
               country: '',
               lat,
               lng,
@@ -2264,7 +2059,8 @@
             },
           ],
           box,
-          input
+          input,
+          onSelect
         );
         return;
       }
@@ -2294,7 +2090,7 @@
 
     try {
       const [pRes, wRes, omRes, nRes, ttRes] = await Promise.allSettled(requests);
-      if (currentRun !== searchRunId) return;
+      if (currentRun !== (isReloc ? relocSearchRunId : searchRunId)) return;
 
       const merged = [];
       const seen = new Set();
@@ -2311,7 +2107,7 @@
         const key = `${normalizeName(name)}|${lat.toFixed(2)}|${lng.toFixed(2)}`;
         if (seen.has(key)) return;
         seen.add(key);
-        merged.push({ name: name.trim(), sub: sub || name, country: country || '', lat, lng });
+        merged.push({ name: name.trim(), sub: sub || name, country: country || '', lat, lng: normalizeLng(lng) });
       };
 
       if (ttRes && ttRes.status === 'fulfilled' && Array.isArray(ttRes.value?.results)) {
@@ -2356,13 +2152,13 @@
 
       const items = merged.slice(0, 9);
       if (items.length === 0) {
-        box.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:#64748b">No se encontraron resultados. Puedes pegar un enlace de Google Maps, coordenadas (<code>25.68, -100.31</code>) o hacer <b>clic derecho en el mapa</b>.</div>`;
+        box.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:#64748b">No se encontraron resultados. Prueba otro nombre o pega un enlace de Google Maps.</div>`;
         return;
       }
 
-      renderSearchSuggestions(items, box, input);
+      renderSearchSuggestions(items, box, input, onSelect);
     } catch {
-      if (currentRun !== searchRunId) return;
+      if (currentRun !== (isReloc ? relocSearchRunId : searchRunId)) return;
       box.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:#e11d48">No se pudo conectar con la búsqueda. Revisa tu conexión.</div>`;
     }
   }
@@ -2371,6 +2167,8 @@
     const stats = computeStats();
     const el = $('panel-stats');
     if (!el) return;
+
+    const prevScroll = el.querySelector('.panel-scroll')?.scrollTop || 0;
 
     if (stats.stopCount === 0) {
       el.innerHTML = `<div class="empty-state"><div class="empty-icon"><i data-lucide="bar-chart-3"></i></div><h3>Sin estadísticas todavía</h3><p>Añade al menos dos destinos para ver kilómetros totales, países y desglose por transporte.</p></div>`;
@@ -2430,6 +2228,9 @@
       </div>
     `;
 
+    const nextScroll = el.querySelector('.panel-scroll');
+    if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
+
     const sp = $('statsPlayBtn');
     if (sp) sp.onclick = () => openPlayback(false);
   }
@@ -2437,6 +2238,8 @@
   function renderAdventures() {
     const el = $('panel-adventures');
     if (!el) return;
+
+    const prevScroll = el.querySelector('.panel-scroll')?.scrollTop || 0;
 
     el.innerHTML = `
       <div class="panel-scroll">
@@ -2448,18 +2251,30 @@
           <button class="btn-primary btn-sm" type="submit"><i data-lucide="plus"></i>Crear</button>
         </form>
 
-        ${state.adventures.map((a) => `
-          <div class="adv-card ${a.id === state.activeId ? 'active' : ''}">
-            <button class="adv-select-btn" data-sel-adv="${a.id}" type="button">
-              <div class="adv-title">${esc(a.title)} ${a.id === state.activeId ? '<i data-lucide="check" style="width:15px;height:15px;color:#1d4ed8"></i>' : ''}</div>
-              <div class="adv-meta">${a.destinations.length} ${a.destinations.length === 1 ? 'destino' : 'destinos'}</div>
-            </button>
-            <div class="adv-actions">
-              <button class="btn-outline btn-sm" data-dup-adv="${a.id}" type="button"><i data-lucide="copy"></i>Duplicar</button>
-              ${state.adventures.length > 1 ? `<button class="delete-btn" data-del-adv="${a.id}" type="button"><i data-lucide="trash-2"></i>Eliminar</button>` : ''}
+        ${state.adventures.map((a) => {
+          const isRenaming = renamingAdvId === a.id;
+          return `
+            <div class="adv-card ${a.id === state.activeId ? 'active' : ''}">
+              ${isRenaming ? `
+                <form class="adv-rename-form" data-ren-form="${a.id}">
+                  <input class="input-sm" id="renameAdvInput" type="text" value="${esc(a.title)}" maxlength="80" />
+                  <button class="btn-primary btn-sm" type="submit">Guardar</button>
+                  <button class="btn-outline btn-sm" type="button" data-ren-cancel="${a.id}">Cancelar</button>
+                </form>
+              ` : `
+                <button class="adv-select-btn" data-sel-adv="${a.id}" type="button">
+                  <div class="adv-title">${esc(a.title)} ${a.id === state.activeId ? '<i data-lucide="check" style="width:15px;height:15px;color:#1d4ed8"></i>' : ''}</div>
+                  <div class="adv-meta">${a.destinations.length} ${a.destinations.length === 1 ? 'destino' : 'destinos'}</div>
+                </button>
+              `}
+              <div class="adv-actions">
+                ${!isRenaming ? `<button class="btn-outline btn-sm" data-ren-adv="${a.id}" type="button"><i data-lucide="pencil"></i>Renombrar</button>` : ''}
+                <button class="btn-outline btn-sm" data-dup-adv="${a.id}" type="button"><i data-lucide="copy"></i>Duplicar</button>
+                ${state.adventures.length > 1 ? `<button class="delete-btn" data-del-adv="${a.id}" type="button"><i data-lucide="trash-2"></i>Eliminar</button>` : ''}
+              </div>
             </div>
-          </div>
-        `).join('')}
+          `;
+        }).join('')}
 
         <div class="stats-section">
           <h3>Respaldo local</h3>
@@ -2479,6 +2294,9 @@
       </div>
     `;
 
+    const nextScroll = el.querySelector('.panel-scroll');
+    if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
+
     $('createAdvForm').onsubmit = (e) => {
       e.preventDefault();
       const val = $('newAdvTitle').value.trim();
@@ -2489,6 +2307,8 @@
       saveState();
       selectedStopId = null;
       expandedStopId = null;
+      relocatingStopId = null;
+      renamingAdvId = null;
       switchView('itinerary');
       computeAllLegs();
     };
@@ -2499,8 +2319,49 @@
         saveState();
         selectedStopId = null;
         expandedStopId = null;
+        relocatingStopId = null;
+        renamingAdvId = null;
         switchView('itinerary');
         computeAllLegs().then(fitAllStops);
+      };
+    });
+
+    el.querySelectorAll('[data-ren-adv]').forEach((b) => {
+      b.onclick = () => {
+        renamingAdvId = b.dataset.renAdv;
+        renderAdventures();
+        refreshIcons();
+        const inp = $('renameAdvInput');
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+      };
+    });
+
+    el.querySelectorAll('[data-ren-cancel]').forEach((b) => {
+      b.onclick = () => {
+        renamingAdvId = null;
+        renderAdventures();
+        refreshIcons();
+      };
+    });
+
+    el.querySelectorAll('[data-ren-form]').forEach((form) => {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const id = form.dataset.renForm;
+        const val = $('renameAdvInput')?.value.trim();
+        if (val) {
+          const target = state.adventures.find((a) => a.id === id);
+          if (target) {
+            target.title = val;
+            target.updatedAt = new Date().toISOString();
+            saveState();
+          }
+        }
+        renamingAdvId = null;
+        renderAllPanels();
       };
     });
 
@@ -2515,8 +2376,8 @@
         state.adventures.unshift(copy);
         state.activeId = copy.id;
         saveState();
-        renderAdventures();
-        refreshIcons();
+        renamingAdvId = null;
+        computeAllLegs();
       };
     });
 
@@ -2525,6 +2386,7 @@
         if (state.adventures.length <= 1) return;
         state.adventures = state.adventures.filter((a) => a.id !== b.dataset.delAdv);
         if (state.activeId === b.dataset.delAdv) state.activeId = state.adventures[0].id;
+        renamingAdvId = null;
         saveState();
         computeAllLegs();
       };
@@ -2592,6 +2454,172 @@
     if (map) setTimeout(() => map.invalidateSize({ animate: false }), 60);
   }
 
+  // === Reordenado por pulsación larga (Long-Press Drag & Drop) ===
+  function bindLongPressReorder() {
+    const panel = $('panel-itinerary');
+    if (!panel) return;
+
+    const clearDropIndicators = () => {
+      panel.querySelectorAll('.stop-card').forEach((c) => {
+        c.classList.remove('drop-before', 'drop-after');
+      });
+    };
+
+    const cleanupDrag = () => {
+      if (!dragState) return;
+      clearTimeout(dragState.timer);
+      if (dragState.scrollRaf) cancelAnimationFrame(dragState.scrollRaf);
+      if (dragState.ghost) dragState.ghost.remove();
+      dragState.card?.classList.remove('is-dragging');
+      clearDropIndicators();
+      document.body.classList.remove('is-reordering');
+      dragState = null;
+    };
+
+    const computeDropSlot = (clientY) => {
+      const cards = Array.from(panel.querySelectorAll('.stop-card'));
+      let slot = cards.length;
+      for (let i = 0; i < cards.length; i++) {
+        const rect = cards[i].getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          slot = i;
+          break;
+        }
+      }
+      return { cards, slot };
+    };
+
+    const updateDropVisual = (clientY) => {
+      if (!dragState || !dragState.active) return;
+      const { cards, slot } = computeDropSlot(clientY);
+      const fromIdx = dragState.fromIdx;
+      const toIdx = slot > fromIdx ? slot - 1 : slot;
+      dragState.targetIdx = toIdx;
+
+      clearDropIndicators();
+      if (toIdx !== fromIdx && cards.length > 0) {
+        if (slot < cards.length) {
+          cards[slot].classList.add('drop-before');
+        } else {
+          cards[cards.length - 1].classList.add('drop-after');
+        }
+      }
+    };
+
+    const autoScrollStep = () => {
+      if (!dragState || !dragState.active) return;
+      const scrollEl = panel.querySelector('.panel-scroll');
+      if (scrollEl) {
+        const rect = scrollEl.getBoundingClientRect();
+        const edge = 48;
+        if (dragState.lastY < rect.top + edge) {
+          scrollEl.scrollTop -= 6;
+          updateDropVisual(dragState.lastY);
+        } else if (dragState.lastY > rect.bottom - edge) {
+          scrollEl.scrollTop += 6;
+          updateDropVisual(dragState.lastY);
+        }
+      }
+      dragState.scrollRaf = requestAnimationFrame(autoScrollStep);
+    };
+
+    const activateDrag = (ds) => {
+      if (!dragState || dragState !== ds) return;
+      if (activeAdv().destinations.length < 2) {
+        cleanupDrag();
+        return;
+      }
+
+      ds.active = true;
+      document.body.classList.add('is-reordering');
+
+      const rect = ds.card.getBoundingClientRect();
+      ds.offsetY = ds.startY - rect.top;
+
+      const ghost = document.createElement('div');
+      ghost.className = 'drag-ghost';
+      ghost.style.left = `${rect.left}px`;
+      ghost.style.top = `${rect.top}px`;
+      ghost.style.width = `${rect.width}px`;
+      ghost.innerHTML = ds.card.querySelector('.stop-head')?.outerHTML || '';
+      document.body.appendChild(ghost);
+      ds.ghost = ghost;
+
+      ds.card.classList.add('is-dragging');
+      if (navigator.vibrate) {
+        try { navigator.vibrate(18); } catch {}
+      }
+      updateDropVisual(ds.lastY);
+      ds.scrollRaf = requestAnimationFrame(autoScrollStep);
+    };
+
+    panel.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      const head = e.target.closest('.stop-head');
+      if (!head) return;
+      const card = head.closest('.stop-card');
+      if (!card || activeAdv().destinations.length < 2) return;
+
+      const fromIdx = Number(card.dataset.stopIdx);
+      if (!Number.isFinite(fromIdx)) return;
+
+      cleanupDrag();
+      const ds = {
+        fromIdx,
+        targetIdx: fromIdx,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastY: e.clientY,
+        offsetY: 0,
+        card,
+        active: false,
+        ghost: null,
+        scrollRaf: null,
+        timer: null,
+      };
+      ds.timer = setTimeout(() => activateDrag(ds), 300);
+      dragState = ds;
+    });
+
+    window.addEventListener(
+      'pointermove',
+      (e) => {
+        if (!dragState) return;
+        if (!dragState.active) {
+          if (Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY) > 8) {
+            cleanupDrag();
+          }
+          return;
+        }
+        e.preventDefault();
+        dragState.lastY = e.clientY;
+        if (dragState.ghost) {
+          dragState.ghost.style.top = `${e.clientY - dragState.offsetY}px`;
+        }
+        updateDropVisual(e.clientY);
+      },
+      { passive: false }
+    );
+
+    const finishDrag = () => {
+      if (!dragState) return;
+      const wasActive = dragState.active;
+      const fromIdx = dragState.fromIdx;
+      const toIdx = dragState.targetIdx;
+      cleanupDrag();
+
+      if (wasActive) {
+        suppressClickUntil = Date.now() + 260;
+        if (fromIdx !== toIdx) {
+          moveStopOrder(fromIdx, toIdx);
+        }
+      }
+    };
+
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  }
+
   function bindGlobalEvents() {
     document.querySelectorAll('.nav-link').forEach((b) => {
       b.onclick = () => {
@@ -2625,6 +2653,11 @@
       if (container && box && !container.contains(e.target)) {
         box.classList.add('hidden');
       }
+      document.querySelectorAll('[data-reloc-box]').forEach((rBox) => {
+        if (!rBox.contains(e.target)) {
+          rBox.querySelector('.search-results')?.classList.add('hidden');
+        }
+      });
     });
 
     document.addEventListener('keydown', (e) => {
@@ -2633,6 +2666,7 @@
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.key === 'Escape') {
+        cancelRecordCountdown();
         if (playback.cinema) setCinemaMode(false);
         else closePlayback();
       } else if (e.key === 'h' || e.key === 'H') {
@@ -2658,25 +2692,18 @@
     $('closePlaybackTopBtn').onclick = closePlayback;
     $('mobileExitPbBtn').onclick = closePlayback;
 
+    // Botones del nuevo asistente nativo de grabación de pantalla
     const dlBtn = $('downloadVideoBtn');
-    if (dlBtn) dlBtn.onclick = exportTripVideo;
+    if (dlBtn) dlBtn.onclick = openRecordModal;
     const mdlBtn = $('mobileDownloadBtn');
-    if (mdlBtn) mdlBtn.onclick = exportTripVideo;
-
-    const cancelExp = $('cancelExportBtn');
-    if (cancelExp) {
-      cancelExp.onclick = () => {
-        exportCancelled = true;
-      };
-    }
-    const manualDlBtn = $('manualDownloadBtn');
-    if (manualDlBtn) manualDlBtn.onclick = triggerExportDownload;
-    const closeExpBtn = $('closeExportBtn');
-    if (closeExpBtn) {
-      closeExpBtn.onclick = () => {
-        $('exportOverlay').classList.add('hidden');
-      };
-    }
+    if (mdlBtn) mdlBtn.onclick = openRecordModal;
+    const closeRec = $('closeRecordModal');
+    if (closeRec) closeRec.onclick = () => $('recordModal').classList.add('hidden');
+    const startRec = $('startCleanRecordBtn');
+    if (startRec) startRec.onclick = startCleanRecordSequence;
+    document.querySelectorAll('#recordPlatformTabs .record-tab').forEach((btn) => {
+      btn.onclick = () => renderRecordPlatformGuide(btn.dataset.platform);
+    });
 
     const cinemaBtn = $('cinemaBtn');
     if (cinemaBtn) cinemaBtn.onclick = () => setCinemaMode(true);
@@ -2710,8 +2737,9 @@
     }
 
     $('playPauseBtn').onclick = () => {
+      cancelRecordCountdown();
       if (playback.progress >= 1) {
-        resetPlaybackToStart();
+        resetPlaybackToStart(true);
       } else {
         playback.playing = !playback.playing;
         playback.lastTs = null;
@@ -2722,18 +2750,30 @@
 
     $('videoScrubber').oninput = (e) => {
       clearFlyState();
+      cancelRecordCountdown();
       playback.progress = parseFloat(e.target.value);
       playback.holdSec = 0;
       playback.dwellDoneIdx = -1;
       playback.cam = null;
       $('finaleCard').classList.add('hidden');
-      updatePlaybackFrame(playback.progress);
+      updatePlaybackFrame(playback.progress, 0.016);
     };
 
     document.querySelectorAll('.speed-btn').forEach((b) => {
       b.onclick = () => {
         playback.speed = Number(b.dataset.speed);
         document.querySelectorAll('.speed-btn').forEach((x) => x.classList.toggle('active', x === b));
+        if (playback.open && playback.segments.length) {
+          preloadPlaybackTiles(playback.segments, playback.speed);
+          if (playback.followCamera && map && playback.activeIdx >= 0) {
+            const curSeg = playback.segments[playback.activeIdx];
+            const ideal = getLegZoom(curSeg, playback.speed);
+            if (playback.zoom !== ideal) {
+              playback.zoom = ideal;
+              map.setZoom(ideal, { animate: false });
+            }
+          }
+        }
       };
     });
 
@@ -2741,6 +2781,7 @@
       const segs = playback.segments;
       if (!segs.length) return;
       clearFlyState();
+      cancelRecordCountdown();
       const cur = segs.findIndex((s) => playback.progress >= s.startT && playback.progress <= s.endT);
       const next = Math.max(0, Math.min(segs.length - 1, (cur >= 0 ? cur : segs.length - 1) + delta));
       playback.progress = segs[next].startT + 0.001;
@@ -2748,7 +2789,7 @@
       playback.dwellDoneIdx = -1;
       playback.cam = null;
       $('finaleCard').classList.add('hidden');
-      updatePlaybackFrame(playback.progress);
+      updatePlaybackFrame(playback.progress, 0.016);
     };
 
     $('prevLegBtn').onclick = () => jumpLeg(-1);
@@ -2770,7 +2811,7 @@
         const curSeg = playback.segments[Math.max(0, playback.activeIdx)] || playback.segments[0];
         playback.zoom = getLegZoom(curSeg, playback.speed);
         map.setZoom(playback.zoom, { animate: false });
-        updatePlaybackFrame(playback.progress);
+        updatePlaybackFrame(playback.progress, 0.016);
       }
     };
 
@@ -2791,6 +2832,8 @@
     window.addEventListener('online', syncOnline);
     window.addEventListener('offline', syncOnline);
     syncOnline();
+
+    bindLongPressReorder();
   }
 
   // === Arranque ===
