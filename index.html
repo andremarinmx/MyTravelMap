@@ -16,6 +16,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="MyTravelMap" />
     <link rel="manifest" href="./manifest.json" />
+    <link rel="apple-touch-icon" href="./assets/icon-192.png" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -38,7 +39,7 @@
     />
 
     <!-- Estilos propios -->
-    <link rel="stylesheet" href="./styles.css?v=4" />
+    <link rel="stylesheet" href="./styles.css?v=6" />
   </head>
   <body>
     <div id="app" class="app">
@@ -119,6 +120,10 @@
               <i data-lucide="eye-off"></i>
               <span>Solo mapa</span>
             </button>
+            <button id="downloadVideoBtn" class="pb-chip" type="button" title="Exportar animación en video">
+              <i data-lucide="download"></i>
+              <span>Descargar</span>
+            </button>
             <button id="fullscreenBtn" class="pb-chip" type="button" aria-label="Pantalla completa">
               <i data-lucide="maximize-2"></i>
               <span>Pantalla completa</span>
@@ -180,6 +185,9 @@
               </div>
 
               <div class="pb-mobile-actions">
+                <button id="mobileDownloadBtn" class="pb-icon-btn" type="button" aria-label="Descargar video">
+                  <i data-lucide="download"></i>
+                </button>
                 <button id="mobileCinemaBtn" class="pb-icon-btn" type="button" aria-label="Modo solo mapa">
                   <i data-lucide="eye-off"></i>
                 </button>
@@ -216,6 +224,31 @@
       </nav>
     </div>
 
+    <!-- Pantalla de carga y descarga de video -->
+    <div id="exportOverlay" class="export-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+      <div class="export-card">
+        <div id="exportIconWrap" class="export-icon-wrap">
+          <div class="export-spinner"></div>
+        </div>
+        <h3 id="exportTitle">Preparando tu video...</h3>
+        <p id="exportStatus">Iniciando exportación...</p>
+        <div id="exportBarTrack" class="export-bar-track">
+          <div id="exportBarFill" class="export-bar-fill"></div>
+        </div>
+        <div id="exportMeta" class="export-meta">
+          <span id="exportPct" class="mono">0%</span>
+          <button id="cancelExportBtn" class="btn-outline btn-sm" type="button">Cancelar</button>
+        </div>
+        <div id="exportDoneActions" class="export-done-actions hidden">
+          <button id="manualDownloadBtn" class="btn-primary full-width" type="button">
+            <i data-lucide="download"></i>
+            <span>Guardar video</span>
+          </button>
+          <button id="closeExportBtn" class="btn-outline full-width" type="button">Cerrar</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Modal de guía de instalación -->
     <div id="installModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="installTitle">
       <div class="modal-card">
@@ -227,7 +260,7 @@
         </div>
         <div class="modal-body">
           <p><strong>iPhone (Safari):</strong> Toca el botón <em>Compartir</em> y selecciona <em>Añadir a pantalla de inicio</em>.</p>
-          <p><strong>Android (Chrome):</strong> Toca el menú <em>⋮</em> y selecciona <em>Instalar aplicación</em>.</p>
+          <p><strong>Android (Chrome):</strong> Abre el enlace directo en Chrome (no desde WhatsApp/Instagram), toca <em>⋮</em> y selecciona <em>Instalar aplicación</em>.</p>
           <p><strong>PC (Chrome / Edge):</strong> Haz clic en el icono de instalación en la barra de direcciones.</p>
         </div>
         <button id="okInstallModal" class="btn-primary full-width" type="button">Entendido</button>
@@ -252,6 +285,6 @@
     ></script>
 
     <!-- Lógica de la app -->
-    <script src="./script.js?v=4" defer></script>
+    <script src="./script.js?v=6" defer></script>
   </body>
 </html>

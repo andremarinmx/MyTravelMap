@@ -7,8 +7,11 @@
   const QUICK_CITIES = ['Madrid', 'París', 'Roma', 'Tokio', 'Ciudad de México', 'Buenos Aires'];
 
   // Opcional (gratis y sin tarjeta en developer.tomtom.com):
-  // Si pegas aquí tu API key de TomTom, también buscará negocios, hoteles y restaurantes locales.
   const TOMTOM_KEY = '';
+
+  const ESRI_TILE_URL = 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+  const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  const ESRI_TOPO_URL = 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}';
 
   const TRANSPORT = {
     car:   { label: 'Carro', color: '#2563eb', weight: 4,   dashed: false, speed: 85,  icon: 'car' },
@@ -242,6 +245,10 @@
   let flyTimer = null;
   let cinemaHintTimer = null;
   let deferredInstallPrompt = null;
+  let activeTileUrlTemplate = ESRI_TILE_URL;
+  let exportCancelled = false;
+  let lastExportUrl = null;
+  let lastExportFilename = 'mi-aventura.mp4';
 
   let playback = {
     open: false,
@@ -274,7 +281,68 @@
     saveState();
   }
 
-  // === Inicialización estable de Leaflet (zoom entero + buffer alto) ===
+  // === Utilidades de teselas (Precarga a 4x y renderizado de video) ===
+  function lng2tileX(lng, z) {
+    return ((lng + 180) / 360) * Math.pow(2, z);
+  }
+
+  function lat2tileY(lat, z) {
+    const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+    const r = toRad(clamped);
+    return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, z);
+  }
+
+  function formatTileUrl(template, z, x, y) {
+    return template.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
+  }
+
+  function preloadPlaybackTiles(segments, baseZoom) {
+    if (!segments.length) return;
+    const keys = new Set();
+    const urls = [];
+
+    const addTile = (z, tx, ty) => {
+      const n = Math.pow(2, z);
+      const wx = ((tx % n) + n) % n;
+      if (ty < 0 || ty >= n) return;
+      const key = `${z}/${wx}/${ty}`;
+      if (keys.has(key)) return;
+      keys.add(key);
+      urls.push(formatTileUrl(activeTileUrlTemplate, z, wx, ty));
+    };
+
+    for (const seg of segments) {
+      const path = seg.leg.path;
+      const z = baseZoom;
+      const step = Math.max(1, Math.floor(path.length / 12));
+      for (let i = 0; i < path.length; i += step) {
+        const pt = path[i];
+        const cx = Math.floor(lng2tileX(pt.lng, z));
+        const cy = Math.floor(lat2tileY(pt.lat, z));
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            addTile(z, cx + dx, cy + dy);
+          }
+        }
+      }
+      if (urls.length >= 110) break;
+    }
+
+    let idx = 0;
+    const pump = () => {
+      if (!playback.open || idx >= urls.length) return;
+      const batchEnd = Math.min(urls.length, idx + 4);
+      for (; idx < batchEnd; idx++) {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.src = urls[idx];
+      }
+      if (idx < urls.length) setTimeout(pump, 90);
+    };
+    pump();
+  }
+
+  // === Inicialización estable de Leaflet ===
   let map = null;
   let editLayerGroup = null;
   let playbackLayers = {
@@ -317,7 +385,8 @@
       minZoom: 2,
       maxZoom: 18,
       maxNativeZoom: 18,
-      keepBuffer: 10,
+      keepBuffer: 4,
+      updateInterval: 80,
       updateWhenZooming: false,
       updateWhenIdle: false,
       crossOrigin: true,
@@ -325,13 +394,10 @@
 
     const isHttp = location.protocol === 'http:' || location.protocol === 'https:';
 
-    const primaryTiles = L.tileLayer(
-      'https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
-      {
-        ...tileOpts,
-        attribution: 'Tiles &copy; Esri &mdash; Source: Esri, DeLorme, NAVTEQ',
-      }
-    );
+    const primaryTiles = L.tileLayer(ESRI_TILE_URL, {
+      ...tileOpts,
+      attribution: 'Tiles &copy; Esri &mdash; Source: Esri, DeLorme, NAVTEQ',
+    });
 
     let tileErrors = 0;
     let switchedToFallback = false;
@@ -339,9 +405,8 @@
       tileErrors += 1;
       if (switchedToFallback || tileErrors < 4) return;
       switchedToFallback = true;
-      const fallbackUrl = isHttp
-        ? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
-        : 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}';
+      const fallbackUrl = isHttp ? OSM_TILE_URL : ESRI_TOPO_URL;
+      activeTileUrlTemplate = fallbackUrl;
       L.tileLayer(fallbackUrl, {
         ...tileOpts,
         attribution: isHttp ? '&copy; OpenStreetMap contributors' : 'Tiles &copy; Esri',
@@ -351,14 +416,13 @@
     primaryTiles.addTo(map);
     editLayerGroup = L.layerGroup().addTo(map);
 
-    // Tocar/clicar el mapa durante el Modo Cine restaura los controles
     map.on('click', () => {
       if (playback.open && playback.cinema) {
         setCinemaMode(false);
       }
     });
 
-    // Clic derecho (o toque largo en móvil) para agregar un destino directamente en el mapa
+    // Clic derecho (o toque largo en móvil) para agregar un destino nuevo en el mapa
     map.on('contextmenu', async (e) => {
       if (playback.open) return;
       const { lat, lng } = e.latlng;
@@ -691,7 +755,7 @@
     map.fitBounds(bounds, { padding: [64, 64], maxZoom: 11, animate: false });
   }
 
-  // === Reproducción de video animado (cinemática, estable y fluida) ===
+  // === Reproducción de video animado ===
   function buildTimeline() {
     const rawDurs = legs.map((l) =>
       Math.min(5.6, Math.max(2.8, 2.2 + Math.log10(Math.max(10, l.distanceMeters / 1000)) * 0.85))
@@ -904,6 +968,7 @@
     map.setView([p0.lat, p0.lng], baseZoom, { animate: false });
     playback.cam = { lat: p0.lat, lng: p0.lng };
     updatePlaybackFrame(0);
+    preloadPlaybackTiles(segments, baseZoom);
 
     setTimeout(() => {
       if (map && playback.open) map.invalidateSize({ animate: false });
@@ -1008,18 +1073,20 @@
       playback.activeIdx = active.legIndex;
 
       if (active.legIndex > 0 && playback.followCamera && playback.playing) {
-        const ideal = targetZoom(active.leg.distanceMeters, mode);
+        const idealRaw = targetZoom(active.leg.distanceMeters, mode);
+        const ideal = playback.speed >= 3 ? Math.min(idealRaw, 6) : idealRaw;
         if (playback.zoom !== null && Math.abs(ideal - playback.zoom) >= 2) {
           playback.zoom = ideal;
           playback.flying = true;
-          playback.holdSec = 0.78;
+          const flyDur = playback.speed >= 3 ? 0.36 : 0.72;
+          playback.holdSec = flyDur + 0.05;
           playback.cam = { lat: sample.pos.lat, lng: sample.pos.lng };
-          map.flyTo([sample.pos.lat, sample.pos.lng], ideal, { duration: 0.72, easeLinearity: 0.3 });
+          map.flyTo([sample.pos.lat, sample.pos.lng], ideal, { duration: flyDur, easeLinearity: 0.35 });
           if (flyTimer) clearTimeout(flyTimer);
           flyTimer = setTimeout(() => {
             playback.flying = false;
             flyTimer = null;
-          }, 760);
+          }, (flyDur + 0.04) * 1000);
         }
       }
     }
@@ -1073,19 +1140,26 @@
       playback.dwellDoneIdx !== active.legIndex
     ) {
       playback.dwellDoneIdx = active.legIndex;
-      playback.holdSec = Math.max(playback.holdSec, 0.65 / Math.min(2, playback.speed));
+      playback.holdSec = Math.max(playback.holdSec, 0.65 / Math.min(2.5, playback.speed));
     }
 
     if (playback.followCamera && !playback.flying) {
+      const followRate = playback.speed >= 3 ? 0.35 : 0.25;
       if (!playback.cam) {
         playback.cam = { lat: sample.pos.lat, lng: sample.pos.lng };
       } else {
         playback.cam = {
-          lat: playback.cam.lat + (sample.pos.lat - playback.cam.lat) * 0.25,
-          lng: playback.cam.lng + (sample.pos.lng - playback.cam.lng) * 0.25,
+          lat: playback.cam.lat + (sample.pos.lat - playback.cam.lat) * followRate,
+          lng: playback.cam.lng + (sample.pos.lng - playback.cam.lng) * followRate,
         };
       }
-      map.panTo([playback.cam.lat, playback.cam.lng], { animate: false });
+      const curCenter = map.getCenter();
+      if (
+        Math.abs(curCenter.lat - playback.cam.lat) > 0.0001 ||
+        Math.abs(curCenter.lng - playback.cam.lng) > 0.0001
+      ) {
+        map.panTo([playback.cam.lat, playback.cam.lng], { animate: false });
+      }
     }
 
     const legKm = active.leg.distanceMeters / 1000;
@@ -1125,13 +1199,17 @@
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px">
         ${used.map((m) => `<div style="display:flex;justify-content:space-between"><span>${TRANSPORT[m].label}</span><span class="mono" style="color:#cbd5e1">${formatKm(stats.byTransport[m].km)} · ${Math.round(stats.byTransport[m].pct)}%</span></div>`).join('')}
       </div>
-      <div style="display:flex;gap:8px">
-        <button id="replayBtn" class="btn-primary" style="flex:1" type="button">Ver de nuevo</button>
-        <button id="exitFinaleBtn" class="btn-outline" style="flex:1;background:rgba(255,255,255,0.1);border-color:rgba(255,255,255,0.2);color:#fff" type="button">Volver</button>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button id="finaleDownloadBtn" class="btn-primary full-width" type="button"><i data-lucide="download"></i>Descargar video</button>
+        <div style="display:flex;gap:8px">
+          <button id="replayBtn" class="btn-outline" style="flex:1;background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.2);color:#fff" type="button">Ver de nuevo</button>
+          <button id="exitFinaleBtn" class="btn-outline" style="flex:1;background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#fff" type="button">Volver</button>
+        </div>
       </div>
     `;
     el.classList.remove('hidden');
 
+    $('finaleDownloadBtn').onclick = exportTripVideo;
     $('replayBtn').onclick = resetPlaybackToStart;
     $('exitFinaleBtn').onclick = closePlayback;
     refreshIcons();
@@ -1172,6 +1250,566 @@
     const name = playback.playing ? 'pause' : playback.progress >= 1 ? 'rotate-ccw' : 'play';
     btn.innerHTML = `<i data-lucide="${name}"></i>`;
     refreshIcons();
+  }
+
+  // === Pantalla de carga y exportación real del video (MP4 / WebM) ===
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawCanvasVehicle(ctx, x, y, deg, mode, color) {
+    ctx.save();
+    ctx.translate(x, y);
+
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.35)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 22, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+
+    if (mode === 'plane') {
+      ctx.rotate(toRad(deg));
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(0, -12);
+      ctx.lineTo(3, -3);
+      ctx.lineTo(12, 3);
+      ctx.lineTo(12, 6);
+      ctx.lineTo(3, 3);
+      ctx.lineTo(2, 9);
+      ctx.lineTo(6, 12);
+      ctx.lineTo(6, 14);
+      ctx.lineTo(0, 12);
+      ctx.lineTo(-6, 14);
+      ctx.lineTo(-6, 12);
+      ctx.lineTo(-2, 9);
+      ctx.lineTo(-3, 3);
+      ctx.lineTo(-12, 6);
+      ctx.lineTo(-12, 3);
+      ctx.lineTo(-3, -3);
+      ctx.closePath();
+      ctx.fill();
+    } else if (mode === 'car') {
+      ctx.fillStyle = color;
+      roundRectPath(ctx, -10, -4, 20, 8, 3);
+      ctx.fill();
+      roundRectPath(ctx, -6, -9, 12, 6, 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-6, 5, 2.5, 0, Math.PI * 2);
+      ctx.arc(6, 5, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (mode === 'train') {
+      ctx.fillStyle = color;
+      roundRectPath(ctx, -8, -10, 16, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      roundRectPath(ctx, -5, -7, 10, 5, 1.5);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(-4, 4, 1.6, 0, Math.PI * 2);
+      ctx.arc(4, 4, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(-11, 2);
+      ctx.lineTo(11, 2);
+      ctx.lineTo(8, 9);
+      ctx.lineTo(-8, 9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillRect(-6, -5, 12, 6);
+      ctx.fillRect(-2, -10, 4, 5);
+    }
+
+    ctx.restore();
+  }
+
+  function setExportUiState(mode, title, status, pct = 0) {
+    const overlay = $('exportOverlay');
+    const iconWrap = $('exportIconWrap');
+    const titleEl = $('exportTitle');
+    const statusEl = $('exportStatus');
+    const barTrack = $('exportBarTrack');
+    const barFill = $('exportBarFill');
+    const metaEl = $('exportMeta');
+    const pctEl = $('exportPct');
+    const doneActions = $('exportDoneActions');
+    const manualBtn = $('manualDownloadBtn');
+
+    if (!overlay) return;
+    overlay.classList.remove('hidden');
+
+    if (titleEl) titleEl.textContent = title;
+    if (statusEl) statusEl.textContent = status;
+
+    if (mode === 'loading') {
+      iconWrap.className = 'export-icon-wrap';
+      iconWrap.innerHTML = `<div class="export-spinner"></div>`;
+      barTrack.classList.remove('hidden');
+      metaEl.classList.remove('hidden');
+      doneActions.classList.add('hidden');
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      barFill.style.width = `${clamped}%`;
+      pctEl.textContent = `${clamped}%`;
+    } else if (mode === 'done') {
+      iconWrap.className = 'export-icon-wrap done';
+      iconWrap.innerHTML = `<i data-lucide="check"></i>`;
+      barTrack.classList.add('hidden');
+      metaEl.classList.add('hidden');
+      doneActions.classList.remove('hidden');
+      if (manualBtn) manualBtn.classList.remove('hidden');
+      refreshIcons();
+    } else if (mode === 'error') {
+      iconWrap.className = 'export-icon-wrap error';
+      iconWrap.innerHTML = `<i data-lucide="x"></i>`;
+      barTrack.classList.add('hidden');
+      metaEl.classList.add('hidden');
+      doneActions.classList.remove('hidden');
+      if (manualBtn) manualBtn.classList.add('hidden');
+      refreshIcons();
+    }
+  }
+
+  function triggerExportDownload() {
+    if (!lastExportUrl) return;
+    const a = document.createElement('a');
+    a.href = lastExportUrl;
+    a.download = lastExportFilename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  async function exportTripVideo() {
+    if (!playback.segments.length) return;
+
+    if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) {
+      setExportUiState(
+        'error',
+        'Exportación no compatible',
+        'Este navegador no permite generar el archivo directo. Puedes usar el botón «Solo mapa» y grabar tu pantalla.'
+      );
+      return;
+    }
+
+    const mimeCandidates = [
+      'video/mp4;codecs=avc1.42E01E',
+      'video/mp4',
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    const mimeType = mimeCandidates.find((m) => {
+      try {
+        return MediaRecorder.isTypeSupported(m);
+      } catch {
+        return false;
+      }
+    });
+
+    if (!mimeType) {
+      setExportUiState(
+        'error',
+        'Formato no compatible',
+        'Tu navegador no soporta grabación de video en Canvas. Usa «Solo mapa» para grabar pantalla.'
+      );
+      return;
+    }
+
+    if (lastExportUrl) {
+      URL.revokeObjectURL(lastExportUrl);
+      lastExportUrl = null;
+    }
+
+    playback.playing = false;
+    updatePlayIcon();
+    exportCancelled = false;
+
+    setExportUiState('loading', 'Creando tu video...', 'Preparando mapa y trayectorias...', 2);
+
+    const W = 1280;
+    const H = 720;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+
+    const segs = playback.segments;
+    const baseZoom = computeTripBaseZoom();
+    const stops = activeAdv().destinations;
+    const exportSpeed = Math.max(1, playback.speed);
+
+    // 1) Precargar teselas necesarias
+    const tileCache = new Map();
+    const neededTiles = [];
+    const seenTiles = new Set();
+
+    const registerTile = (z, tx, ty) => {
+      const n = Math.pow(2, z);
+      const wx = ((tx % n) + n) % n;
+      if (ty < 0 || ty >= n) return;
+      const key = `${z}/${wx}/${ty}`;
+      if (seenTiles.has(key)) return;
+      seenTiles.add(key);
+      neededTiles.push({ key, url: formatTileUrl(activeTileUrlTemplate, z, wx, ty) });
+    };
+
+    for (const seg of segs) {
+      const z = baseZoom;
+      const step = Math.max(1, Math.floor(seg.leg.path.length / 18));
+      for (let i = 0; i < seg.leg.path.length; i += step) {
+        const pt = seg.leg.path[i];
+        const cx = Math.floor(lng2tileX(pt.lng, z));
+        const cy = Math.floor(lat2tileY(pt.lat, z));
+        for (let dx = -3; dx <= 3; dx++) {
+          for (let dy = -2; dy <= 2; dy++) {
+            registerTile(z, cx + dx, cy + dy);
+          }
+        }
+      }
+    }
+
+    const maxTiles = neededTiles.slice(0, 180);
+    let loadedCount = 0;
+    const loadOneTile = (item) =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        const timer = setTimeout(() => {
+          loadedCount++;
+          resolve();
+        }, 4500);
+        img.onload = () => {
+          clearTimeout(timer);
+          tileCache.set(item.key, img);
+          loadedCount++;
+          resolve();
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          loadedCount++;
+          resolve();
+        };
+        img.src = item.url;
+      });
+
+    for (let i = 0; i < maxTiles.length; i += 8) {
+      if (exportCancelled) {
+        $('exportOverlay').classList.add('hidden');
+        return;
+      }
+      await Promise.all(maxTiles.slice(i, i + 8).map(loadOneTile));
+      setExportUiState(
+        'loading',
+        'Creando tu video...',
+        `Cargando mapa (${loadedCount}/${maxTiles.length})...`,
+        2 + (loadedCount / Math.max(1, maxTiles.length)) * 28
+      );
+    }
+
+    if (exportCancelled) {
+      $('exportOverlay').classList.add('hidden');
+      return;
+    }
+
+    // 2) Iniciar MediaRecorder
+    const stream = canvas.captureStream(30);
+    const chunks = [];
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4500000 });
+    } catch {
+      recorder = new MediaRecorder(stream, { mimeType });
+    }
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    const recordingDone = new Promise((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+
+    const projectPt = (lat, lng, centerX, centerY, z) => ({
+      x: W / 2 + (lng2tileX(lng, z) - centerX) * 256,
+      y: H / 2 + (lat2tileY(lat, z) - centerY) * 256,
+    });
+
+    const drawStrokePath = (pts, centerX, centerY, z, mode, isGhost = false) => {
+      if (pts.length < 2) return;
+      const cfg = TRANSPORT[mode];
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      ctx.beginPath();
+      pts.forEach((pt, idx) => {
+        const p = projectPt(pt.lat, pt.lng, centerX, centerY, z);
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+
+      if (isGhost) {
+        ctx.strokeStyle = 'rgba(100, 116, 139, 0.3)';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.restore();
+        return;
+      }
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = cfg.weight + 5;
+      ctx.stroke();
+
+      ctx.setLineDash(cfg.dashed ? (mode === 'plane' ? [12, 14] : [8, 12]) : []);
+      ctx.strokeStyle = cfg.color;
+      ctx.lineWidth = cfg.weight + 1;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const renderCanvasFrame = (p) => {
+      const clamped = Math.max(0, Math.min(1, p));
+      const active = segs.find((s) => clamped >= s.startT && clamped <= s.endT) || segs[segs.length - 1];
+      const span = active.endT - active.startT;
+      const rawLt = span > 0 ? Math.max(0, Math.min(1, (clamped - active.startT) / span)) : 1;
+      const lt = easeInOut(rawLt);
+      const sample = samplePath(active.leg.path, active.cum, lt);
+      const mode = active.leg.transport;
+      const cfg = TRANSPORT[mode];
+
+      const camLat = sample.pos.lat;
+      const camLng = sample.pos.lng;
+      const z = baseZoom;
+      const centerX = lng2tileX(camLng, z);
+      const centerY = lat2tileY(camLat, z);
+
+      ctx.fillStyle = '#dbeafe';
+      ctx.fillRect(0, 0, W, H);
+
+      const n = Math.pow(2, z);
+      const minTx = Math.floor(centerX - W / 512) - 1;
+      const maxTx = Math.floor(centerX + W / 512) + 1;
+      const minTy = Math.floor(centerY - H / 512) - 1;
+      const maxTy = Math.floor(centerY + H / 512) + 1;
+
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        for (let ty = minTy; ty <= maxTy; ty++) {
+          if (ty < 0 || ty >= n) continue;
+          const wx = ((tx % n) + n) % n;
+          const img = tileCache.get(`${z}/${wx}/${ty}`);
+          if (img) {
+            const dx = Math.floor(W / 2 + (tx - centerX) * 256);
+            const dy = Math.floor(H / 2 + (ty - centerY) * 256);
+            ctx.drawImage(img, dx, dy, 257, 257);
+          }
+        }
+      }
+
+      segs.forEach((s, i) => {
+        if (i < active.legIndex) {
+          drawStrokePath(s.leg.path, centerX, centerY, z, s.leg.transport, false);
+        } else if (i > active.legIndex) {
+          drawStrokePath(s.leg.path, centerX, centerY, z, s.leg.transport, true);
+        }
+      });
+      drawStrokePath(sample.partial, centerX, centerY, z, mode, false);
+
+      const arrived = rawLt >= 0.9 || clamped >= 1;
+      const justLeftStart = active.legIndex === 0 && rawLt <= 0.12;
+      const arrivalIdx = arrived ? active.legIndex + 1 : justLeftStart ? 0 : -1;
+      const visibleCount = clamped >= 1 ? stops.length : active.legIndex + (arrived ? 2 : 1);
+
+      for (let i = 0; i < Math.min(visibleCount, stops.length); i++) {
+        const s = stops[i];
+        const pt = projectPt(s.lat, s.lng, centerX, centerY, z);
+        if (pt.x < -80 || pt.x > W + 80 || pt.y < -80 || pt.y > H + 80) continue;
+
+        const isStart = i === 0;
+        const isEnd = i === stops.length - 1 && stops.length > 1;
+        const bg = isStart ? '#0f172a' : isEnd ? '#1d4ed8' : TRANSPORT[s.transportFromPrev].color;
+        const isHL = i === arrivalIdx;
+
+        ctx.save();
+        ctx.font = isHL ? '700 14px "Plus Jakarta Sans", sans-serif' : '700 12px "Plus Jakarta Sans", sans-serif';
+        const labelText = isHL && s.country ? `${s.name} · ${s.country}` : s.name;
+        const tw = ctx.measureText(labelText).width;
+        const bw = tw + 22;
+        const bh = isHL ? 40 : 26;
+        const bx = pt.x - bw / 2;
+        const by = pt.y - 20 - bh;
+
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.25)';
+        ctx.shadowBlur = 8;
+        ctx.fillStyle = isHL ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.95)';
+        roundRectPath(ctx, bx, by, bw, bh, 10);
+        ctx.fill();
+
+        ctx.shadowBlur = 0;
+        ctx.textAlign = 'center';
+        if (isHL) {
+          ctx.fillStyle = '#7dd3fc';
+          ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
+          ctx.fillText(isStart ? 'Inicio del viaje' : `Destino ${i + 1}`, pt.x, by + 15);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
+          ctx.fillText(labelText, pt.x, by + 31);
+        } else {
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(labelText, pt.x, by + 17);
+        }
+        ctx.restore();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, isHL ? 16 : 14, 0, Math.PI * 2);
+        ctx.fillStyle = bg;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 13px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(i + 1), pt.x, pt.y + 1);
+        ctx.restore();
+      }
+
+      const vp = projectPt(sample.pos.lat, sample.pos.lng, centerX, centerY, z);
+      drawCanvasVehicle(ctx, vp.x, vp.y, sample.deg, mode, cfg.color);
+
+      const legKm = active.leg.distanceMeters / 1000;
+      const traveled = active.distBeforeKm + legKm * lt;
+      const fromStop = stops[active.legIndex];
+      const toStop = stops[active.legIndex + 1];
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      roundRectPath(ctx, 24, 24, 420, 82, 14);
+      ctx.fill();
+
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(activeAdv().title, 40, 48);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 13px "JetBrains Mono", monospace';
+      ctx.fillText(formatKm(traveled), 428, 48);
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 17px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(`${fromStop.name} → ${toStop.name}`, 40, 74);
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(`${cfg.label} · ${formatKm(legKm)} · ${formatDur(active.leg.durationHours)}`, 40, 94);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
+      ctx.font = '700 13px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText('MyTravelMap', W - 24, H - 20);
+      ctx.restore();
+    };
+
+    renderCanvasFrame(0);
+    recorder.start(250);
+
+    let exportProgress = 0;
+    let lastNow = null;
+    let holdHold = 0;
+    let doneDwell = -1;
+
+    await new Promise((resolve) => {
+      const stepFrame = (now) => {
+        if (exportCancelled) {
+          resolve();
+          return;
+        }
+        if (lastNow === null) lastNow = now;
+        const dt = Math.min(0.08, (now - lastNow) / 1000);
+        lastNow = now;
+
+        const curSeg = segs.find((s) => exportProgress >= s.startT && exportProgress <= s.endT) || segs[segs.length - 1];
+        const span = curSeg.endT - curSeg.startT;
+        const rawLt = span > 0 ? (exportProgress - curSeg.startT) / span : 1;
+
+        if (rawLt >= 0.9 && curSeg.legIndex < segs.length - 1 && doneDwell !== curSeg.legIndex) {
+          doneDwell = curSeg.legIndex;
+          holdHold = 0.55 / Math.min(2, exportSpeed);
+        }
+
+        if (holdHold > 0) {
+          holdHold = Math.max(0, holdHold - dt);
+        } else {
+          exportProgress += (dt * exportSpeed) / playback.totalSec;
+        }
+
+        const clampedP = Math.min(1, exportProgress);
+        renderCanvasFrame(clampedP);
+        setExportUiState(
+          'loading',
+          'Creando tu video...',
+          `Grabando tramo ${curSeg.legIndex + 1} de ${segs.length}...`,
+          30 + clampedP * 68
+        );
+
+        if (clampedP >= 1) {
+          setTimeout(resolve, 850);
+          return;
+        }
+        requestAnimationFrame(stepFrame);
+      };
+      requestAnimationFrame(stepFrame);
+    });
+
+    setExportUiState('loading', 'Creando tu video...', 'Finalizando archivo de video...', 99);
+    if (recorder.state !== 'inactive') recorder.stop();
+    await recordingDone;
+    stream.getTracks().forEach((t) => t.stop());
+
+    if (exportCancelled || chunks.length === 0) {
+      $('exportOverlay').classList.add('hidden');
+      return;
+    }
+
+    const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const blob = new Blob(chunks, { type: mimeType });
+    lastExportUrl = URL.createObjectURL(blob);
+    const safeTitle =
+      (activeAdv().title || 'mi-aventura')
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/gi, '-')
+        .replace(/^-|-$/g, '') || 'mi-aventura';
+    lastExportFilename = `${safeTitle}.${ext}`;
+
+    triggerExportDownload();
+    setExportUiState(
+      'done',
+      '¡Video listo!',
+      `Tu descarga (${lastExportFilename}) ya comenzó. Si no la ves, pulsa «Guardar video».`
+    );
   }
 
   // === Paneles de interfaz ===
@@ -1527,7 +2165,6 @@
     box.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:#64748b">Buscando...</div>`;
     box.classList.remove('hidden');
 
-    // 1) Soporte para pegar coordenadas (ej. 25.6866, -100.3161) o URL completa de Google Maps
     const gmapsPinMatch = query.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
     const gmapsAtMatch = query.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
     const gmapsQMatch = query.match(/[?&](?:q|ll)=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
@@ -1564,7 +2201,6 @@
       }
     }
 
-    // 2) Buscar en paralelo en fuentes 100% gratuitas (con sesgo geográfico si hay zoom cercano)
     const useBias = map && map.getZoom() >= 6;
     const center = useBias ? map.getCenter() : null;
     const photonBias = center ? `&lat=${center.lat.toFixed(4)}&lon=${center.lng.toFixed(4)}` : '';
@@ -1953,6 +2589,26 @@
     $('closePlaybackTopBtn').onclick = closePlayback;
     $('mobileExitPbBtn').onclick = closePlayback;
 
+    const dlBtn = $('downloadVideoBtn');
+    if (dlBtn) dlBtn.onclick = exportTripVideo;
+    const mdlBtn = $('mobileDownloadBtn');
+    if (mdlBtn) mdlBtn.onclick = exportTripVideo;
+
+    const cancelExp = $('cancelExportBtn');
+    if (cancelExp) {
+      cancelExp.onclick = () => {
+        exportCancelled = true;
+      };
+    }
+    const manualDlBtn = $('manualDownloadBtn');
+    if (manualDlBtn) manualDlBtn.onclick = triggerExportDownload;
+    const closeExpBtn = $('closeExportBtn');
+    if (closeExpBtn) {
+      closeExpBtn.onclick = () => {
+        $('exportOverlay').classList.add('hidden');
+      };
+    }
+
     const cinemaBtn = $('cinemaBtn');
     if (cinemaBtn) cinemaBtn.onclick = () => setCinemaMode(true);
     const mobileCinemaBtn = $('mobileCinemaBtn');
@@ -2069,6 +2725,9 @@
 
   // === Arranque ===
   function boot() {
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
     initMap();
     bindGlobalEvents();
     switchView('itinerary');
